@@ -117,12 +117,12 @@ bool SessionRuntime::reserve_checkpoints() {
 // longest idle first: a cached batch slot's, or the solo session's (-1) while no request works in slot 0. None leaves
 // in a window beside a write from a session (write_beside): its park would wait for that write, and the window's
 // slot waits for room instead, as one does for a slot's end.
-std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool solo) const {
+std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool solo, bool include_partial) const {
     std::vector<std::pair<double, int>> idle;
     if (disk.writing_here()) return idle;
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (b != keep && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
+        if (b != keep && sl.cached && !sl.active && (include_partial || !sl.partial)) idle.emplace_back(sl.idle_busy, b);
     }
     if (solo && keep != 0 && !solo_busy && solo_out == nullptr && live_ok && !live.empty() &&
         (bs.empty() || (!bs[0].cached && !bs[0].active)))
@@ -238,8 +238,14 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     session().kv_trim(0);
     set_active(active);
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else live_ok = false;
+    if (b >= 0) {
+        bs[(size_t) b].cached = false;
+        bs[(size_t) b].partial = false;
+        bs[(size_t) b].partial_prompt.clear();
+        bs[(size_t) b].partial_imgs.clear();
+    } else {
+        live_ok = false;
+    }
     ids.clear();
     imgs.clear();
     cks.clear();
@@ -282,6 +288,20 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) return r;
+    }
+    if (r.status == basalt::model::Status::Refused) {
+        for (const auto& idle : pool_idle(b, false, true)) {
+            if (idle.second < 0 || !bs[(size_t) idle.second].partial) continue;
+            basalt::log::info("basalt serve",
+                              "KV pool short: slot %d needs %lld positions; yielded partial slot %d leaves VRAM (%s)",
+                              b, (long long) positions, idle.second, s.kv_pool_line().c_str());
+            ++park_figures.yield_short;
+            bool beside_failed = false;
+            pool_park(idle.second, false, &beside_failed);
+            if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
+            r = s.kv_back(positions);
+            if (r.status != basalt::model::Status::Refused) return r;
+        }
     }
     return r;
 }

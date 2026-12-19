@@ -132,7 +132,7 @@ bool SessionRuntime::next_batch_window() {
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
-    int ready = 0, newest = -1;
+    int ready = 0, newest = -1, newest_swapped = -1;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -142,6 +142,7 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
@@ -180,12 +181,13 @@ bool SessionRuntime::next_batch_window() {
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
-    if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
-    if (ready == 0 && newest >= 0) {
+    const int victim = newest >= 0 ? newest : newest_swapped;
+    if (ready == 0 && victim >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
+    if (ready == 0 && victim >= 0) {
         basalt::log::warn("basalt serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
-                          newest, (long long) bs[(size_t) newest].p);
-        end_slot(newest, "room");
-        pool_ready_[(size_t) newest] = 1;
+                          victim, (long long) bs[(size_t) victim].p);
+        end_slot(victim, "room");
+        pool_ready_[(size_t) victim] = 1;
         std::fflush(stdout);
         sched_note();
         return true;
