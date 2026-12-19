@@ -354,12 +354,8 @@ BatchScratch::~BatchScratch() {
     for (int r = 1; r < tp_size; ++r) {
         if (tp_cand_stage0[r]) cudaFree(tp_cand_stage0[r]);
         if (tp_cand_cnt_stage0[r]) cudaFree(tp_cand_cnt_stage0[r]);
-        if (tp_sel_stage0[r]) cudaFree(tp_sel_stage0[r]);
-        if (tp_sel_cnt_stage0[r]) cudaFree(tp_sel_cnt_stage0[r]);
         tp_cand_stage0[r] = nullptr;
         tp_cand_cnt_stage0[r] = nullptr;
-        tp_sel_stage0[r] = nullptr;
-        tp_sel_cnt_stage0[r] = nullptr;
     }
     if (tp_logits[0]) {
         cudaFree(tp_logits[0]);
@@ -454,9 +450,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                     rok = cudaMalloc(&b.tp_merged_cand, tile * (size_t) tp_size * tk * sizeof(uint64_t)) == cudaSuccess;
                     for (int p = 1; p < tp_size && rok; ++p) {
                         rok = cudaMalloc(&b.tp_cand_stage0[p], tile * tk * sizeof(uint64_t)) == cudaSuccess &&
-                              cudaMalloc(&b.tp_cand_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess &&
-                              cudaMalloc(&b.tp_sel_stage0[p], tile * tk * sizeof(int32_t)) == cudaSuccess &&
-                              cudaMalloc(&b.tp_sel_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess;
+                              cudaMalloc(&b.tp_cand_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess;
                     }
                 }
                 if (!rok) {

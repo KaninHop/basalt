@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -951,11 +952,13 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_cand_split_kernel(
 }
 
 // On Rank 0: merges candidates from all ranks into exact global top_k, then scatters local indices (gpos >> shift)
-// in ascending order into each rank's sel_out[owner] and sel_cnt_out[owner].
+// in ascending order into each rank's sel_out[owner] and sel_cnt_out[owner] via coalesced shared-memory staging.
 __global__ void __launch_bounds__(kTopThreads) idx_topk_global_merge_kernel(
     SplitTopkPtrs p, int n_ranks, int mask, int shift, const int32_t* __restrict__ pos, int top_k,
     uint64_t* __restrict__ merged_cand) {
-    extern __shared__ __align__(16) uint32_t s_sel[];
+    extern __shared__ __align__(16) uint32_t s_merge_smem[];
+    uint32_t* s_sel = s_merge_smem;
+    int32_t* s_out = reinterpret_cast<int32_t*>(s_sel + top_k);
     bk::pdl_wait();
     const int r = blockIdx.x;
     const int tid = (int) threadIdx.x;
@@ -994,11 +997,22 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_global_merge_kernel(
             const int match = (valid && (int) (gpos & (uint32_t) mask) == owner) ? 1 : 0;
             int chunk_tot = 0;
             const int off = block_excl_scan(s_wt, match, chunk_tot);
-            if (match) dst[out_base + off] = (int32_t) (gpos >> shift);
+            if (match) s_out[out_base + off] = (int32_t) (gpos >> shift);
             out_base += chunk_tot;
             __syncthreads();
         }
+        // Flush only out_base valid entries using coalesced 16-byte int4 BAR1 writes (plus scalar tail).
+        if ((top_k & 3) == 0 && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0)) {
+            const int n4 = out_base >> 2;
+            int4* dst4 = reinterpret_cast<int4*>(dst);
+            const int4* src4 = reinterpret_cast<const int4*>(s_out);
+            for (int i = tid; i < n4; i += kTopThreads) dst4[i] = src4[i];
+            for (int i = (n4 << 2) + tid; i < out_base; i += kTopThreads) dst[i] = s_out[i];
+        } else {
+            for (int i = tid; i < out_base; i += kTopThreads) dst[i] = s_out[i];
+        }
         if (tid == 0) p.sel_cnt_out[owner][r] = out_base;
+        __syncthreads();
     }
 }
 
@@ -1407,7 +1421,7 @@ void idx_topk_global_merge_split(const SplitTopkPtrs& p, int n_ranks, const int3
                                  uint64_t* merged_cand, void* stream0) {
     if (rows <= 0) return;
     const int shift = tp_shift_of(n_ranks), mask = n_ranks - 1;
-    const size_t smem = (size_t) top_k * sizeof(uint32_t);
+    const size_t smem = (size_t) 2 * (size_t) top_k * sizeof(uint32_t);
     bk::launch_pdl(idx_topk_global_merge_kernel, dim3(rows), dim3(kTopThreads), smem, (cudaStream_t) stream0, p, n_ranks,
                    mask, shift, pos, top_k, merged_cand);
     check("idx_topk_global_merge_split");
@@ -1430,7 +1444,11 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
     const int64_t max_local = std::max<int64_t>(1, (max_keys + tp_size - 1) / tp_size);
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
-    if (rows >= 32 && !row_kv) {
+    static const bool whole_attn = []() {
+        const char* e = std::getenv("MISTRAL5_TP_WHOLE_ATTN");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (whole_attn && rows >= 32 && !row_kv) {
         switch (c.fmt) {
             case KvFmt::Nvfp4:
                 attend_rows_split_partial_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(

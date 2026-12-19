@@ -158,8 +158,6 @@ struct BatchScratch {
     uint64_t* tp_merged_cand = nullptr;              // [kLseTileRows * tp_size * top_k] on rank 0
     uint64_t* tp_cand_stage0[TpAllReduce::kMaxRanks] = {};     // [r=1..N-1]: [kLseTileRows * top_k] on rank 0
     int32_t* tp_cand_cnt_stage0[TpAllReduce::kMaxRanks] = {};  // [r=1..N-1]: [kLseTileRows] on rank 0
-    int32_t* tp_sel_stage0[TpAllReduce::kMaxRanks] = {};       // [r=1..N-1]: [kLseTileRows * top_k] on rank 0
-    int32_t* tp_sel_cnt_stage0[TpAllReduce::kMaxRanks] = {};   // [r=1..N-1]: [kLseTileRows] on rank 0
     const uint8_t** tp_row_kv_h[TpAllReduce::kMaxRanks] = {};   // portable pinned [kStage][2][sdsa_layers * kBatchCap]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log

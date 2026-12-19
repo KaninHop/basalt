@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
@@ -343,12 +344,25 @@ void TpAllReduce::allreduce_small(const float* const* local, const float* const*
 
 void TpAllReduce::allreduce_ring(const float* const* local, const float* const* extra, float* const* out, void* const* streams,
                                  int64_t n) {
+    static const int64_t slice_floats = []() {
+        int64_t v = (int64_t) kLargeSliceFloats;
+        if (const char* e = std::getenv("MISTRAL5_TP_RING_SLICE")) {
+            const int m = std::atoi(e);
+            if (m > 0) v = (int64_t) m * 1024ll * 1024ll;
+        }
+        return std::clamp<int64_t>(v, 1024ll * 1024ll, (int64_t) kLargeSliceFloats);
+    }();
+    static const bool ring_push = []() {
+        const char* e = std::getenv("MISTRAL5_TP_RING_PUSH");
+        return !e || std::atoi(e) != 0;
+    }();
+
     int prev = 0;
     cudaGetDevice(&prev);
     const int N = n_ranks_;
 
-    for (int64_t off = 0; off < n; off += (int64_t) kLargeSliceFloats) {
-        const int64_t len = std::min<int64_t>((int64_t) kLargeSliceFloats, n - off);
+    for (int64_t off = 0; off < n; off += slice_floats) {
+        const int64_t len = std::min<int64_t>(slice_floats, n - off);
         // Split slice into N sub-chunks aligned to 4 floats.
         int64_t c_off[kMaxRanks + 1];
         c_off[0] = 0;
@@ -367,69 +381,131 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
             const unsigned blocks = (unsigned) ((len4 + 255) / 256);
             pack_f32_to_bf16_kernel<<<blocks, 256, 0, st>>>(local[r] + off, extra && extra[r] ? extra[r] + off : nullptr,
                                                             large_send_[r], len4);
-            cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+            if (!ring_push) cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
         }
 
-        // Phase 1: Ring Reduce-Scatter (N - 1 steps).
-        // After step s (0..N-2), rank r holds the partial sum of chunk c = (r - 1 - s + 2*N) % N.
-        // After the last step (s = N - 2), rank r holds the FINAL sum of chunk c_owner = (r + 1) % N in large_send_[r] + c_off[c_owner].
-        for (int s = 0; s < N - 1; ++s) {
+        if (ring_push) {
+            // Posted-write PUSH ring: source rank's DMA engine writes to next_r (no non-posted PCIe read stalls).
+            // Phase 1: Ring Reduce-Scatter (N - 1 steps).
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int next_r = (r + 1) % N;
+                    const int c = (r - s + 2 * N) % N;
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaMemcpyPeerAsync(large_recv_[next_r] + co, dev_[next_r], large_send_[r] + co, dev_[r],
+                                        (size_t) clen * sizeof(uint16_t), st);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+                }
+                for (int r = 0; r < N; ++r) {
+                    const int src_r = (r + N - 1) % N;
+                    const int c_in = (r - 1 - s + 2 * N) % N;
+                    const int64_t co = c_off[c_in], clen = c_off[c_in + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    const int64_t clen4 = clen >> 2;
+                    const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
+                    init_f32_add_bf16_kernel<<<blocks, 256, 0, st>>>(
+                        local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr, large_recv_[r] + co,
+                        large_send_[r] + co, clen4);
+                    if (s == N - 2) cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                }
+            }
+
+            // Phase 2: Ring All-Gather (N - 1 steps) using posted-write PUSH into large_send_[next_r].
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int next_r = (r + 1) % N;
+                    const int src_r = (r + N - 1) % N;
+                    const int c = (r + 1 - s + 2 * N) % N;
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    // Ensure next_r finished Phase 1 reads/writes of large_send_[next_r] before first Phase 2 push.
+                    if (s == 0) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[next_r], 0);
+                    else cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    cudaMemcpyPeerAsync(large_send_[next_r] + co, dev_[next_r], large_send_[r] + co, dev_[r],
+                                        (size_t) clen * sizeof(uint16_t), st);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+                }
+            }
+
+            // Unpack final BF16 slice into out[r] + off on all ranks.
             for (int r = 0; r < N; ++r) {
                 const int src_r = (r + N - 1) % N;
-                const int c = (r - 1 - s + 2 * N) % N;
-                const int64_t co = c_off[c], clen = c_off[c + 1] - co;
-                if (clen <= 0) continue;
                 cudaSetDevice(dev_[r]);
                 const cudaStream_t st = (cudaStream_t) streams[r];
                 cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
-                cudaMemcpyPeerAsync(large_recv_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
-                                    (size_t) clen * sizeof(uint16_t), st);
+                const int64_t len4 = len >> 2;
+                const unsigned blocks = (unsigned) ((len4 + 255) / 256);
+                unpack_bf16_to_f32_kernel<<<blocks, 256, 0, st>>>(large_send_[r], out[r] + off, len4);
                 cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
             }
-            for (int r = 0; r < N; ++r) {
-                const int c = (r - 1 - s + 2 * N) % N;
-                const int64_t co = c_off[c], clen = c_off[c + 1] - co;
-                if (clen <= 0) continue;
-                cudaSetDevice(dev_[r]);
-                const cudaStream_t st = (cudaStream_t) streams[r];
-                // Disjoint chunks across steps; ev_lready_ ring causality protects Phase 2 chunk reuse.
-                const int64_t clen4 = clen >> 2;
-                const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
-                init_f32_add_bf16_kernel<<<blocks, 256, 0, st>>>(
-                    local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr, large_recv_[r] + co,
-                    large_send_[r] + co, clen4);
-                cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+        } else {
+            // Phase 1: Ring Reduce-Scatter (N - 1 steps, pull).
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int src_r = (r + N - 1) % N;
+                    const int c = (r - 1 - s + 2 * N) % N;
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    cudaMemcpyPeerAsync(large_recv_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
+                                        (size_t) clen * sizeof(uint16_t), st);
+                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                }
+                for (int r = 0; r < N; ++r) {
+                    const int c = (r - 1 - s + 2 * N) % N;
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    // Disjoint chunks across steps; ev_lready_ ring causality protects Phase 2 chunk reuse.
+                    const int64_t clen4 = clen >> 2;
+                    const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
+                    init_f32_add_bf16_kernel<<<blocks, 256, 0, st>>>(
+                        local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr, large_recv_[r] + co,
+                        large_send_[r] + co, clen4);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+                }
             }
-        }
 
-        // Phase 2: Ring All-Gather (N - 1 steps) so every rank gets all N finalized chunks in large_send_[r].
-        for (int s = 0; s < N - 1; ++s) {
+            // Phase 2: Ring All-Gather (N - 1 steps, pull) so every rank gets all N finalized chunks in large_send_[r].
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int src_r = (r + N - 1) % N;
+                    const int c = (r - s + 2 * N) % N;   // chunk finalized at src_r
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    cudaMemcpyPeerAsync(large_send_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
+                                        (size_t) clen * sizeof(uint16_t), st);
+                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                }
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(dev_[r]);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) streams[r]);
+                }
+            }
+
+            // Unpack final BF16 slice into out[r] + off on all ranks.
             for (int r = 0; r < N; ++r) {
-                const int src_r = (r + N - 1) % N;
-                const int c = (r - s + 2 * N) % N;   // chunk finalized at src_r
-                const int64_t co = c_off[c], clen = c_off[c + 1] - co;
-                if (clen <= 0) continue;
                 cudaSetDevice(dev_[r]);
                 const cudaStream_t st = (cudaStream_t) streams[r];
-                cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
-                cudaMemcpyPeerAsync(large_send_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
-                                    (size_t) clen * sizeof(uint16_t), st);
+                const int64_t len4 = len >> 2;
+                const unsigned blocks = (unsigned) ((len4 + 255) / 256);
+                unpack_bf16_to_f32_kernel<<<blocks, 256, 0, st>>>(large_send_[r], out[r] + off, len4);
                 cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
             }
-            for (int r = 0; r < N; ++r) {
-                cudaSetDevice(dev_[r]);
-                cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) streams[r]);
-            }
-        }
-
-        // Unpack final BF16 slice into out[r] + off on all ranks.
-        for (int r = 0; r < N; ++r) {
-            cudaSetDevice(dev_[r]);
-            const cudaStream_t st = (cudaStream_t) streams[r];
-            const int64_t len4 = len >> 2;
-            const unsigned blocks = (unsigned) ((len4 + 255) / 256);
-            unpack_bf16_to_f32_kernel<<<blocks, 256, 0, st>>>(large_send_[r], out[r] + off, len4);
-            cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
         }
         large_used_ = true;
     }
