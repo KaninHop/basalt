@@ -211,13 +211,22 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, float* __restrict__ out, int r0,
-                                   const int32_t* __restrict__ sel_cnt = nullptr, int tp_rank = 0, int tp_shift = 0) {
+                                   const int32_t* __restrict__ sel_cnt = nullptr, int tp_rank = 0, int tp_shift = 0,
+                                   SdsaPart* __restrict__ part_ml = nullptr) {
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
     const bool use_sel = n > top_k;
     const int32_t nk = SPLIT ? (use_sel ? sel_cnt[r] : split_local_n(n, tp_rank, tp_shift)) : (use_sel ? top_k : n);
+    if constexpr (WHOLE_ROW && SPLIT) {
+        if (nk == 0) {
+            float* dst = out + (size_t) r * heads * kSdsaHeadDim;
+            for (int i = (int) threadIdx.x; i < heads * kSdsaHeadDim; i += kAttnThreads) dst[i] = 0.f;
+            if ((int) threadIdx.x < heads) part_ml[(size_t) r * heads + threadIdx.x] = {-INFINITY, 0.f};
+            return;
+        }
+    }
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
@@ -373,29 +382,47 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     }
 
     if constexpr (WHOLE_ROW) {
-        float* dst = out + (size_t) r * heads * kSdsaHeadDim;
-        if constexpr (F == KvFmt::Nvfp4) {
-            __syncthreads();
-            dst = &sm.rotated[0][0];
-        }
-        const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
+        if constexpr (SPLIT) {
+            float* dst = out + (size_t) r * heads * kSdsaHeadDim;
+            const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
+            const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f;
+            const float inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads)
-                *reinterpret_cast<float2*>(dst + g * kSdsaHeadDim + d) =
-                    make_float2(o[j][0] / l0, o[j][1] / l0);
-            if (g + 8 < heads)
-                *reinterpret_cast<float2*>(dst + (g + 8) * kSdsaHeadDim + d) =
-                    make_float2(o[j][2] / l1, o[j][3] / l1);
-        }
-        if constexpr (F == KvFmt::Nvfp4) {
-            __syncthreads();
-            for (int h = warp; h < heads; h += 8) {
-                float v[8];
-                rotate_head(sm.rotated[h], v, lane);
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads)
+                    *reinterpret_cast<float2*>(dst + g * kSdsaHeadDim + d) =
+                        make_float2(o[j][0] * inv0, o[j][1] * inv0);
+                if (g + 8 < heads)
+                    *reinterpret_cast<float2*>(dst + (g + 8) * kSdsaHeadDim + d) =
+                        make_float2(o[j][2] * inv1, o[j][3] * inv1);
+            }
+            if (tid < heads) part_ml[(size_t) r * heads + tid] = {sm.m[tid], sm.l[tid]};
+        } else {
+            float* dst = out + (size_t) r * heads * kSdsaHeadDim;
+            if constexpr (F == KvFmt::Nvfp4) {
+                __syncthreads();
+                dst = &sm.rotated[0][0];
+            }
+            const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) out[((size_t) r * heads + h) * kSdsaHeadDim + 32 * i + lane] = v[i];
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads)
+                    *reinterpret_cast<float2*>(dst + g * kSdsaHeadDim + d) =
+                        make_float2(o[j][0] / l0, o[j][1] / l0);
+                if (g + 8 < heads)
+                    *reinterpret_cast<float2*>(dst + (g + 8) * kSdsaHeadDim + d) =
+                        make_float2(o[j][2] / l1, o[j][3] / l1);
+            }
+            if constexpr (F == KvFmt::Nvfp4) {
+                __syncthreads();
+                for (int h = warp; h < heads; h += 8) {
+                    float v[8];
+                    rotate_head(sm.rotated[h], v, lane);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) out[((size_t) r * heads + h) * kSdsaHeadDim + 32 * i + lane] = v[i];
+                }
             }
         }
     } else {

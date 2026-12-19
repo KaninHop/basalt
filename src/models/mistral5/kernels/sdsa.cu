@@ -791,6 +791,16 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_split_kernel(const flo
                                        r0, sel_cnt, tp_rank, tp_shift);
 }
 
+template <KvFmt F>
+__global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_split_partial_kernel(
+    const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_cnt, int heads, int top_k,
+    float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ part_o,
+    SdsaPart* __restrict__ part_ml, int r0, int tp_rank, int tp_shift) {
+    attend_tiles_stage<F, true, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1,
+                                      nullptr, nullptr, part_o, r0, sel_cnt, tp_rank, tp_shift, part_ml);
+}
+
 __global__ void __launch_bounds__(kAttnThreads) merge_split_partial_kernel(const int32_t* __restrict__ pos,
                                                                            const int32_t* __restrict__ sel_cnt, int heads,
                                                                            int top_k, int chunks, int tp_rank, int tp_shift,
@@ -1418,13 +1428,35 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_split_partial: too many heads");
     const int shift = tp_shift_of(tp_size);
     const int64_t max_local = std::max<int64_t>(1, (max_keys + tp_size - 1) / tp_size);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = kv_stride(c);
+    if (rows >= 32 && !row_kv) {
+        switch (c.fmt) {
+            case KvFmt::Nvfp4:
+                attend_rows_split_partial_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                break;
+            case KvFmt::Fp8:
+                attend_rows_split_partial_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                break;
+            case KvFmt::Int8:
+                attend_rows_split_partial_kernel<KvFmt::Int8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                break;
+            case KvFmt::Bf16:
+                attend_rows_split_partial_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                break;
+        }
+        check("sdsa_attend_split_partial_rows");
+        return;
+    }
     const int chunks = attn_chunks(top_k, max_local);
     const int slice = std::min(rows, kSplitAttnSlice);
     Part* parts = static_cast<Part*>(scratch);
     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
-    const cudaStream_t st = (cudaStream_t) stream;
-    const int64_t cs = kv_stride(c);
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         const dim3 agrid((unsigned) chunks, (unsigned) n);

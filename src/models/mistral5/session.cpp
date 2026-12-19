@@ -351,6 +351,16 @@ BatchScratch::~BatchScratch() {
         cudaFree(tp_merged_cand);
         tp_merged_cand = nullptr;
     }
+    for (int r = 1; r < tp_size; ++r) {
+        if (tp_cand_stage0[r]) cudaFree(tp_cand_stage0[r]);
+        if (tp_cand_cnt_stage0[r]) cudaFree(tp_cand_cnt_stage0[r]);
+        if (tp_sel_stage0[r]) cudaFree(tp_sel_stage0[r]);
+        if (tp_sel_cnt_stage0[r]) cudaFree(tp_sel_cnt_stage0[r]);
+        tp_cand_stage0[r] = nullptr;
+        tp_cand_cnt_stage0[r] = nullptr;
+        tp_sel_stage0[r] = nullptr;
+        tp_sel_cnt_stage0[r] = nullptr;
+    }
     if (tp_logits[0]) {
         cudaFree(tp_logits[0]);
         tp_logits[0] = nullptr;
@@ -415,7 +425,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         cudaSetDevice(prev);
         if (tp_sdsa_sharded) {
             const int64_t local_ctx = (context + tp_size - 1) / tp_size;
-            const int64_t score_cap = std::max<int64_t>(4ll << 20, 16ll * local_ctx);
+            const int64_t score_cap = std::max<int64_t>(8ll << 20, 32ll * local_ctx);
             const size_t tile = (size_t) TpAllReduce::kLseTileRows;
             const size_t tk = (size_t) g.top_k;
             const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kBatchCap * sizeof(void*);
@@ -442,6 +452,12 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                 }
                 if (r == 0 && rok) {
                     rok = cudaMalloc(&b.tp_merged_cand, tile * (size_t) tp_size * tk * sizeof(uint64_t)) == cudaSuccess;
+                    for (int p = 1; p < tp_size && rok; ++p) {
+                        rok = cudaMalloc(&b.tp_cand_stage0[p], tile * tk * sizeof(uint64_t)) == cudaSuccess &&
+                              cudaMalloc(&b.tp_cand_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess &&
+                              cudaMalloc(&b.tp_sel_stage0[p], tile * tk * sizeof(int32_t)) == cudaSuccess &&
+                              cudaMalloc(&b.tp_sel_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess;
+                    }
                 }
                 if (!rok) {
                     cudaGetLastError();

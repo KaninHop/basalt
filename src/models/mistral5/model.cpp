@@ -997,7 +997,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
             const size_t c = (size_t) (r - 1);
             s.peer_reserves_mib[c] += tp_peer_extra_mib;
         }
-        s.peer_prefill_reserve_bytes = tp_sdsa_sharded_ ? (704ull << 20) : (640ull << 20);
+        s.peer_prefill_reserve_bytes = 640ull << 20;
         basalt::log::info(s.area.c_str(),
                           "TP=%d%s: adding %d MiB scratch/GDP/KV reserve + %llu MiB prefill headroom per TP peer card",
                           tp_size_, tp_sdsa_sharded_ ? " Split-KV" : "", tp_peer_extra_mib,
@@ -1054,7 +1054,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::ExpertTier::Reserve res;
     res.copies = need;
     if (keep_homes) {
-        const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::kTpMaxChunk) +
+        const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::tp_max_chunk()) +
                                            (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull);
         const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
         const uint64_t transient_room = std::max(prompt_chunk_room, vision_room);
@@ -1101,7 +1101,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             }
             max_off = std::max(max_off, off);
         }
-        const int chunk = tp_size_ > 1 ? PromptPath::kTpMaxChunk : PromptPath::kHomeChunk;
+        const int chunk = tp_size_ > 1 ? PromptPath::tp_max_chunk() : PromptPath::kHomeChunk;
         const uint64_t prompt_base = PromptPath::reserve_bytes(pack_.geo, ctx_, chunk) +
                                      (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
                                      2ull * (uint64_t) max_off * stage_slot_;

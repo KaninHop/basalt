@@ -18,13 +18,13 @@ public:
     static constexpr int kMaxRanks = 4;
     /// Small direct BAR1 push threshold: up to 64 rows x 3072 floats (covers solo + batched decode windows).
     static constexpr size_t kSmallMaxFloats = 64ull * 3072ull;
-    /// Prefill slice size for ring AllReduce / tree Broadcast (6 MiB BF16 per rank, divisible by 16).
-    static constexpr size_t kLargeSliceFloats = 1024ull * 3072ull;
+    /// Prefill slice size for ring AllReduce / tree Broadcast (16 MiB BF16 per rank, 1 single slice for 2048-row chunk).
+    static constexpr size_t kLargeSliceFloats = 2048ull * 4096ull;
     /// Split-KV AllGather slice (rows per push) and max per-row width (qh + iqh <= 1152 BF16/rank for TP=4/2: use 2304 for TP=2).
     static constexpr int kAgSliceRows = 512;
     static constexpr size_t kAgRowFloatsMax = 2048 + 256;   // supports both TP=2 (2304) and TP=4 (1152)
     /// Split-KV LSE Reduce-Scatter tile limit (rows per call).
-    static constexpr int kLseTileRows = 128;
+    static constexpr int kLseTileRows = 256;
 
     TpAllReduce() = default;
     ~TpAllReduce();

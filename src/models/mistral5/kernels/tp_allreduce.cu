@@ -387,14 +387,12 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                 cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
             }
             for (int r = 0; r < N; ++r) {
-                const int next_r = (r + 1) % N;
                 const int c = (r - 1 - s + 2 * N) % N;
                 const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                 if (clen <= 0) continue;
                 cudaSetDevice(dev_[r]);
                 const cudaStream_t st = (cudaStream_t) streams[r];
-                // Wait until next_r finished reading our previous large_send_[r] before overwriting it.
-                cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[next_r], 0);
+                // Disjoint chunks across steps; ev_lready_ ring causality protects Phase 2 chunk reuse.
                 const int64_t clen4 = clen >> 2;
                 const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
                 init_f32_add_bf16_kernel<<<blocks, 256, 0, st>>>(

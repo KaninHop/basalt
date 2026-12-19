@@ -57,6 +57,7 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kTpMaxChunk = 2048;  // bounds TpPrompt + PeerEp VRAM cleanly inside peer reserve
+    static int tp_max_chunk();                // optional MISTRAL5_TP_CHUNK override (512/1024/2048/3072/4096)
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
@@ -160,6 +161,7 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
+    void* mlp_xq_h_ = nullptr;   // dedicated MXFP8 hidden planes for TP Rank 0 shared_expert overlap
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

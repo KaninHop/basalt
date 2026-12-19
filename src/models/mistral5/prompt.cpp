@@ -177,6 +177,18 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
+int PromptPath::tp_max_chunk() {
+    static int cached = 0;
+    if (cached) return cached;
+    int v = kTpMaxChunk;
+    if (const char* env = std::getenv("MISTRAL5_TP_CHUNK")) {
+        const int parsed = std::atoi(env);
+        if (parsed == 512 || parsed == 1024 || parsed == 2048 || parsed == 3072 || parsed == 4096) v = parsed;
+    }
+    cached = v;
+    return v;
+}
+
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, int chunk) {
     return buffer_bytes(g, context, chunk, kPromptScores) + kMargin;
 }
@@ -199,6 +211,8 @@ cudaError_t PromptPath::alloc_all() {
     ok = ok && w_->hid != nullptr;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
+    if (m_.tp_size() > 1)
+        mlp_xq_h_ = a(mx::act_bytes(R, std::max<int64_t>(g.n_ff / m_.tp_size(), 4096 / m_.tp_size())));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
@@ -255,6 +269,7 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    mlp_xq_h_ = nullptr;
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -269,7 +284,7 @@ void PromptPath::use(int s) {
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk (kTpMaxChunk under TP=2/4)
-    const int cap_chunk = m_.tp_size() > 1 ? kTpMaxChunk : kMaxChunk;
+    const int cap_chunk = m_.tp_size() > 1 ? tp_max_chunk() : kMaxChunk;
     if (!began_) fit_ = cap_chunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
@@ -623,12 +638,13 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
+    void* h_act = mlp_xq_h_ ? mlp_xq_h_ : eb_.xq_h;
     mx::Product u = one(up, xq_, rows);
-    u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
+    u.relu2_act = h_act;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
     mx::run(u, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
+    mx::Product d = one(down, h_act, rows);
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
@@ -820,8 +836,9 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
         const uint64_t tp_headroom = (m_.tp_size() > 1 && c + 1 < (size_t) m_.tp_size())
                                          ? (m_.tp_sdsa_sharded() ? (352ull << 20) : (288ull << 20))
                                          : 0;
-        for (const int cand : {4096, 2048, 1024, 512}) {
-            if (m_.tp_size() > 1 && cand > kTpMaxChunk) continue;
+        for (const int cand : {4096, 3072, 2048, 1024, 512}) {
+            if (m_.tp_size() > 1 && cand > tp_max_chunk()) continue;
+            if (cand == 3072 && (m_.tp_size() == 1 || tp_max_chunk() != 3072)) continue;
             if (peer_ep_card_bytes(g, cand) + (128ull << 20) + tp_headroom <= free_b) {
                 fit = cand;
                 break;

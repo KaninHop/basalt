@@ -603,8 +603,9 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
         for (const Seg& sg : segs_) max_keys_all = std::max(max_keys_all, sg.keys);
     }
     const int64_t max_local_all = std::max<int64_t>(1, (max_keys_all + N - 1) / N);
-    const int tile_rows = (int) std::max<int64_t>(
-        1, std::min<int64_t>(TpAllReduce::kLseTileRows, bs.tp_sdsa[0].score_cap / max_local_all));
+    const int tile_rows = std::min(rows, TpAllReduce::kLseTileRows);
+    const int score_pass = (int) std::max<int64_t>(
+        1, std::min<int64_t>(tile_rows, bs.tp_sdsa[0].score_cap / max_local_all));
 
     for (int r0 = 0; r0 < rows; r0 += tile_rows) {
         const int tlen = std::min(tile_rows, rows - r0);
@@ -619,32 +620,54 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
                         if (sg.row0 >= r0 + tlen || sg.row0 + sg.rows <= r0) continue;
                         const int s0 = std::max(sg.row0, r0);
                         const int s1 = std::min(sg.row0 + sg.rows, r0 + tlen);
-                        const int sn = s1 - s0;
                         const int64_t lkb = std::max<int64_t>(1, (sg.keys + N - 1) / N);
+                        const int seg_pass = (int) std::max<int64_t>(1, std::min<int64_t>(s1 - s0, sw.score_cap / lkb));
                         const SdsaCache& sc = sg.s->tp_caches_[r][(size_t) sdsa_state];
-                        idx_scores_split(qf + (size_t) s0 * H * g_.idx_dim, qw + (size_t) s0 * H, pos_p[r] + s0, sn, H,
-                                         g_.top_k, sc, sg.keys, r, N, sw.scores, lkb, st[r]);
-                        idx_topk_cand_split(sw.scores, lkb, pos_p[r] + s0, sn, g_.top_k, sg.keys, r, N,
-                                            sw.cand + (size_t) (s0 - r0) * g_.top_k, sw.cand_cnt + (s0 - r0), sw.top_scr, st[r]);
+                        for (int sp0 = s0; sp0 < s1; sp0 += seg_pass) {
+                            const int sn = std::min(seg_pass, s1 - sp0);
+                            idx_scores_split(qf + (size_t) sp0 * H * g_.idx_dim, qw + (size_t) sp0 * H, pos_p[r] + sp0, sn, H,
+                                             g_.top_k, sc, sg.keys, r, N, sw.scores, lkb, st[r]);
+                            idx_topk_cand_split(sw.scores, lkb, pos_p[r] + sp0, sn, g_.top_k, sg.keys, r, N,
+                                                sw.cand + (size_t) (sp0 - r0) * g_.top_k, sw.cand_cnt + (sp0 - r0), sw.top_scr, st[r]);
+                        }
                     }
                 } else {
                     const SdsaCache& sc = tp_caches_[r][(size_t) sdsa_state];
-                    idx_scores_split(qf + (size_t) r0 * H * g_.idx_dim, qw + (size_t) r0 * H, pos_p[r] + r0, tlen, H,
-                                     g_.top_k, sc, max_keys_all, r, N, sw.scores, max_local_all, st[r]);
-                    idx_topk_cand_split(sw.scores, max_local_all, pos_p[r] + r0, tlen, g_.top_k, max_keys_all, r, N,
-                                        sw.cand, sw.cand_cnt, sw.top_scr, st[r]);
+                    for (int sr0 = r0; sr0 < r0 + tlen; sr0 += score_pass) {
+                        const int sn = std::min(score_pass, r0 + tlen - sr0);
+                        idx_scores_split(qf + (size_t) sr0 * H * g_.idx_dim, qw + (size_t) sr0 * H, pos_p[r] + sr0, sn, H,
+                                         g_.top_k, sc, max_keys_all, r, N, sw.scores, max_local_all, st[r]);
+                        idx_topk_cand_split(sw.scores, max_local_all, pos_p[r] + sr0, sn, g_.top_k, max_keys_all, r, N,
+                                            sw.cand + (size_t) (sr0 - r0) * g_.top_k, sw.cand_cnt + (sr0 - r0), sw.top_scr, st[r]);
+                    }
+                }
+                if (r >= 1) {
+                    cudaMemcpyPeerAsync(bs.tp_cand_stage0[r], m_.tp_dev(0), sw.cand, m_.tp_dev(r),
+                                        (size_t) tlen * (size_t) g_.top_k * sizeof(uint64_t), st[r]);
+                    cudaMemcpyPeerAsync(bs.tp_cand_cnt_stage0[r], m_.tp_dev(0), sw.cand_cnt, m_.tp_dev(r),
+                                        (size_t) tlen * sizeof(int32_t), st[r]);
                 }
             }
             m_.tp_ar()->sync_peers_to_rank0(vst);
             cudaSetDevice(m_.device());
             SplitTopkPtrs spt{};
-            for (int r = 0; r < N; ++r) {
-                spt.cand[r] = bs.tp_sdsa[r].cand;
-                spt.cand_cnt[r] = bs.tp_sdsa[r].cand_cnt;
-                spt.sel_out[r] = bs.tp_sdsa[r].sel;
-                spt.sel_cnt_out[r] = bs.tp_sdsa[r].sel_cnt;
+            spt.cand[0] = bs.tp_sdsa[0].cand;
+            spt.cand_cnt[0] = bs.tp_sdsa[0].cand_cnt;
+            spt.sel_out[0] = bs.tp_sdsa[0].sel;
+            spt.sel_cnt_out[0] = bs.tp_sdsa[0].sel_cnt;
+            for (int r = 1; r < N; ++r) {
+                spt.cand[r] = bs.tp_cand_stage0[r];
+                spt.cand_cnt[r] = bs.tp_cand_cnt_stage0[r];
+                spt.sel_out[r] = bs.tp_sel_stage0[r];
+                spt.sel_cnt_out[r] = bs.tp_sel_cnt_stage0[r];
             }
             idx_topk_global_merge_split(spt, N, pos_p[0] + r0, tlen, g_.top_k, bs.tp_merged_cand, st[0]);
+            for (int r = 1; r < N; ++r) {
+                cudaMemcpyPeerAsync(bs.tp_sdsa[r].sel, m_.tp_dev(r), bs.tp_sel_stage0[r], m_.tp_dev(0),
+                                    (size_t) tlen * (size_t) g_.top_k * sizeof(int32_t), st[0]);
+                cudaMemcpyPeerAsync(bs.tp_sdsa[r].sel_cnt, m_.tp_dev(r), bs.tp_sel_cnt_stage0[r], m_.tp_dev(0),
+                                    (size_t) tlen * sizeof(int32_t), st[0]);
+            }
             m_.tp_ar()->sync_rank0_to_peers(vst);
         }
 
@@ -948,14 +971,14 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
             const BlockWeights& br = m_.tp_blocks(r)[bi];
             step_r(r, {br.ffn.read, br.ffn_norm, xf_of(r), xq_of(r)}, {}, 1);
             if (r == 0) {
-                if (!fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
+                // PromptPath::mlp uses dedicated mlp_xq_h_ under TP > 1, so shared_expert overlaps experts_ep_start.
                 shared_expert(w, br.moe, w.xf, rows, w.upd, xq0 != nullptr);
             } else {
                 run_tp_dense(r, br.moe.sh_up, br.moe.sh_down, tw[r]->xf, tw[r]->upd);
             }
         }
         cudaSetDevice(m_.device());
-        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks0.size() ? &blocks0[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b0.moe, rows, true, w.routed, warm);
