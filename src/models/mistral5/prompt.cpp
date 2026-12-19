@@ -59,6 +59,7 @@ PromptPath::~PromptPath() {
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
+    if (side_blas_) cublasDestroy((cublasHandle_t) side_blas_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
@@ -147,6 +148,15 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (m_.tp_size() > 1) {
+        cublasHandle_t sh = nullptr;
+        if (cublasCreate(&sh) != CUBLAS_STATUS_SUCCESS) {
+            err = "cannot open side cuBLAS for TP async route";
+            return false;
+        }
+        cublasSetMathMode(sh, CUBLAS_DEFAULT_MATH);
+        side_blas_ = sh;
+    }
     for (int r = 1; r < m_.tp_size(); ++r) {
         cudaSetDevice(m_.tp_dev(r));
         cublasHandle_t th = nullptr;
@@ -217,6 +227,10 @@ cudaError_t PromptPath::alloc_all() {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    if (m_.tp_size() > 1) {
+        side_xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+        side_blas_ws_ = a(4ull << 20);
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -267,6 +281,8 @@ void PromptPath::free_all() {
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
     stage_n_ = 0;
+    side_xb_ = nullptr;
+    side_blas_ws_ = nullptr;
     *w_ = Work{};
     eb_ = ExpertBufs{};
     mlp_xq_h_ = nullptr;
@@ -659,26 +675,33 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 
 // y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
-                         cudaStream_t st) {
-    const cublasHandle_t h = (cublasHandle_t) blas_;
+                         cudaStream_t st, bool use_side) {
+    const bool side = use_side && side_blas_ != nullptr;
+    const cublasHandle_t h = (cublasHandle_t) (side ? side_blas_ : blas_);
+    void* ws = side ? side_blas_ws_ : blas_ws_;
+    const size_t ws_bytes = side ? (size_t) (4ull << 20) : (size_t) kBlasWorkspace;
+    const uint16_t* xb = side ? side_xb_ : xb_;
     cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    cublasSetWorkspace(h, ws, ws_bytes);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
     const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
-                                          xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          xb, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
-                       const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st) {
+                       const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st,
+                       bool use_side) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
-    bk::f32_to_bf16_bulk(x, xb_, n, st);
-    gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, xb_, n, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
+    const bool side = use_side && side_xb_ != nullptr && side_blas_ != nullptr;
+    uint16_t* xb = side ? side_xb_ : xb_;
+    bk::f32_to_bf16_bulk(x, xb, n, st);
+    gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st, side);
+    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st, side);
+    bf16_lo(x, xb, n, st);
+    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st, side);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
@@ -970,6 +993,10 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
 
         cudaEventRecord(ep_ev_ready_, st);
 
+        static const bool ep_bf16_pull = []() {
+            const char* e = std::getenv("MISTRAL5_EP_BF16_PULL");
+            return !e || std::atoi(e) != 0;
+        }();
         // Launch all active peer cards that hold experts in layer `l` concurrently.
         for (size_t c = 0; c < ep_peers_.size(); ++c) {
             PeerEp& p = ep_peers_[c];
@@ -983,8 +1010,12 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
             expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                             reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, n,
                             p.ids_filt, n, (int64_t) pairs, p.out, p.st);
-            weighted_sum_masked(p.out, p.rw, p.ids_filt, n, k, LT, p.part, p.st);
-            cudaMemcpyPeerAsync(p.part_main, main_dev, p.part, p.dev, (size_t) n * LT * 4, p.st);
+            if (ep_bf16_pull) {
+                weighted_sum_masked_bf16(p.out, p.rw, p.ids_filt, n, k, LT, reinterpret_cast<uint16_t*>(p.part), p.st);
+            } else {
+                weighted_sum_masked(p.out, p.rw, p.ids_filt, n, k, LT, p.part, p.st);
+                cudaMemcpyPeerAsync(p.part_main, main_dev, p.part, p.dev, (size_t) n * LT * 4, p.st);
+            }
             cudaEventRecord(p.ev_done, p.st);
         }
         cudaSetDevice(main_dev);
@@ -1001,7 +1032,13 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
             PeerEp& p = ep_peers_[c];
             if (!p.active || !p.has_layer[(size_t) l]) continue;
             cudaStreamWaitEvent(st, p.ev_done, 0);
-            add_f32_inplace(ep_part_main_ + (size_t) r0 * LT, p.part_main, (int64_t) n * LT, st);
+            if (ep_bf16_pull) {
+                cudaMemcpyPeerAsync(p.part_main, main_dev, p.part, p.dev, (size_t) n * LT * sizeof(uint16_t), st);
+                add_bf16_to_f32_inplace(ep_part_main_ + (size_t) r0 * LT,
+                                        reinterpret_cast<const uint16_t*>(p.part_main), (int64_t) n * LT, st);
+            } else {
+                add_f32_inplace(ep_part_main_ + (size_t) r0 * LT, p.part_main, (int64_t) n * LT, st);
+            }
         }
     }
 

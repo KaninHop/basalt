@@ -49,6 +49,14 @@ bool tp_dist_topk() {
     return v;
 }
 
+bool tp_async_route() {
+    static const bool v = []() {
+        const char* e = std::getenv("MISTRAL5_TP_ASYNC_ROUTE");
+        return !e || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 bool tp_overlap_sh() {
     static const bool v = []() {
         const char* e = std::getenv("MISTRAL5_TP_OVERLAP_SH");
@@ -999,6 +1007,19 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
 
     const bool prof = chunk && tp_prof_enabled();
     const bool overlap_sh = tp_overlap_sh();
+    const bool async_route = !fork && tp_async_route();
+    const auto launch_async_route = [&](const MoeWeights& mw) {
+        bk::RouterArgs ra;
+        ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+        cudaEventRecord(fork_ev_, stream_);
+        cudaStreamWaitEvent(side_, fork_ev_, 0);
+        prompt_->route(w.xr, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, side_, /*use_side=*/true);
+        prompt_->latent(w.lat, rows, side_);
+        if (!prompt_->experts_ep_start(mw.layer, w.ids, w.rw, rows, w.ex_rows, side_))
+            prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, side_);
+        cudaEventRecord(join_ev_, side_);
+        scan_fork_ = -1;
+    };
     if (prof) g_tp_prof.begin(m_.device(), st[0]);
 
     const auto& blocks0 = m_.blocks();
@@ -1050,6 +1071,8 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
                     }
                     std::swap(stream_, side_);
                     cudaEventRecord(join_ev_, side_);
+                } else if (async_route) {
+                    launch_async_route(b0.moe);
                 } else {
                     moe_start(w, b0.moe, w.xr, rows, true, true, true);
                 }
@@ -1096,6 +1119,8 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
                     }
                     std::swap(stream_, side_);
                     cudaEventRecord(join_ev_, side_);
+                } else if (async_route) {
+                    launch_async_route(b0.moe);
                 } else {
                     moe_start(w, b0.moe, w.xr, rows, true, true, false);
                 }

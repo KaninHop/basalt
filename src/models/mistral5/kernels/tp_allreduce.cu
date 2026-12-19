@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -700,7 +701,8 @@ struct LseDstPtrs {
     SdsaPart* ml[TpAllReduce::kMaxRanks];
 };
 
-// Pushes each destination peer p's h_per Q-heads of part_o (FP32) and part_ml into lse_o_[p] / lse_ml_[p] slot my_rank.
+// Pushes each destination peer p's h_per Q-heads of part_o (FP32 or BF16 transport) and FP32 part_ml.
+template <bool Bf16>
 __global__ void tp_lse_push_kernel(const float* __restrict__ part_o, const SdsaPart* __restrict__ part_ml,
                                    LseDstPtrs dsts, int my_rank, int n_ranks, int rows, int h_per) {
     const int64_t full_h = (int64_t) n_ranks * h_per;
@@ -716,11 +718,15 @@ __global__ void tp_lse_push_kernel(const float* __restrict__ part_o, const SdsaP
     if (dst_r == my_rank) return;
     const int64_t hl = h - (int64_t) dst_r * h_per;
     const int64_t dst_idx = (row * h_per + hl) * hd4 + d4;
-    reinterpret_cast<float4*>(dsts.o[dst_r])[dst_idx] = reinterpret_cast<const float4*>(part_o)[idx];
+    if constexpr (Bf16) {
+        reinterpret_cast<uint2*>(dsts.o[dst_r])[dst_idx] = f4_to_bf16x4(reinterpret_cast<const float4*>(part_o)[idx]);
+    } else {
+        reinterpret_cast<float4*>(dsts.o[dst_r])[dst_idx] = reinterpret_cast<const float4*>(part_o)[idx];
+    }
     if (d4 == 0) dsts.ml[dst_r][row * h_per + hl] = part_ml[rh];
 }
 
-template <bool Q8, bool Rotate>
+template <bool Q8, bool Rotate, bool Bf16>
 __global__ void __launch_bounds__(256) tp_lse_merge_kernel(
     const float* __restrict__ self_o, const SdsaPart* __restrict__ self_ml,
     LseDstPtrs srcs, int my_rank, int n_ranks, int h_per, int64_t sender_o_stride, int64_t sender_ml_stride,
@@ -756,9 +762,15 @@ __global__ void __launch_bounds__(256) tp_lse_merge_kernel(
     for (int s = 0; s < n_ranks; ++s) {
         const float w = s_w[s];
         if (w == 0.f) continue;
-        const float v = (s == my_rank)
-                            ? self_o[((size_t) row * full_h + gh) * kSdsaHeadDim + d]
-                            : srcs.o[s][((size_t) row * h_per + hl) * kSdsaHeadDim + d];
+        float v;
+        if (s == my_rank) {
+            v = self_o[((size_t) row * full_h + gh) * kSdsaHeadDim + d];
+        } else if constexpr (Bf16) {
+            const uint16_t* bo = reinterpret_cast<const uint16_t*>(srcs.o[s]);
+            v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bo[((size_t) row * h_per + hl) * kSdsaHeadDim + d]));
+        } else {
+            v = srcs.o[s][((size_t) row * h_per + hl) * kSdsaHeadDim + d];
+        }
         O += v * w;
     }
     float val = L > 0.f ? (O / L) : 0.f;
@@ -858,6 +870,10 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
     const int64_t total4 = (int64_t) rows * heads * (kSdsaHeadDim >> 2);
     const unsigned pblocks = (unsigned) ((total4 + 255) / 256);
 
+    static const bool lse_bf16 = []() {
+        const char* e = std::getenv("MISTRAL5_TP_LSE_BF16");
+        return !e || std::atoi(e) != 0;
+    }();
     for (int r = 0; r < N; ++r) {
         cudaSetDevice(dev_[r]);
         const cudaStream_t st = (cudaStream_t) streams[r];
@@ -872,7 +888,8 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
                 dsts.ml[p] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) r * ml_sender_stride;
             }
         }
-        tp_lse_push_kernel<<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
+        if (lse_bf16) tp_lse_push_kernel<true><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
+        else tp_lse_push_kernel<false><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
         cudaEventRecord((cudaEvent_t) ev_lse_ready_[r][slot], st);
     }
 
@@ -890,20 +907,22 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
         }
         auto* f32 = out_f32 ? out_f32[p] : nullptr;
         auto* q8 = out_q8 ? static_cast<::basalt::kernels::Q81Fm*>(out_q8[p]) : nullptr;
+        const auto launch = [&](auto q8_tag, auto rot_tag) {
+            constexpr bool Q = decltype(q8_tag)::value;
+            constexpr bool R = decltype(rot_tag)::value;
+            if (lse_bf16)
+                tp_lse_merge_kernel<Q, R, true><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+            else
+                tp_lse_merge_kernel<Q, R, false><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+        };
         if (use_q8) {
-            if (rotate_nvfp4)
-                tp_lse_merge_kernel<true, true><<<mgrid, 256, 0, st>>>(
-                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
-            else
-                tp_lse_merge_kernel<true, false><<<mgrid, 256, 0, st>>>(
-                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+            if (rotate_nvfp4) launch(std::true_type{}, std::true_type{});
+            else launch(std::true_type{}, std::false_type{});
         } else {
-            if (rotate_nvfp4)
-                tp_lse_merge_kernel<false, true><<<mgrid, 256, 0, st>>>(
-                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
-            else
-                tp_lse_merge_kernel<false, false><<<mgrid, 256, 0, st>>>(
-                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+            if (rotate_nvfp4) launch(std::false_type{}, std::true_type{});
+            else launch(std::false_type{}, std::false_type{});
         }
         cudaEventRecord((cudaEvent_t) ev_lse_done_[p][slot], st);
     }

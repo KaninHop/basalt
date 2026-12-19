@@ -50,7 +50,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void filter_owner_ids(const int32_t* ids, const uint8_t* owner, uint8_t owner_id, int32_t* out, int pairs, void* stream);
 void weighted_sum_masked(const float* e, const float* w, const int32_t* ids, int rows, int k, int width, float* part,
                          void* stream);
+void weighted_sum_masked_bf16(const float* e, const float* w, const int32_t* ids, int rows, int k, int width,
+                              uint16_t* part_bf16, void* stream);
 void add_f32_inplace(float* dst, const float* src, int64_t n, void* stream);
+void add_bf16_to_f32_inplace(float* dst, const uint16_t* src_bf16, int64_t n, void* stream);
 void rms_norm_rows(const float* x, int rows, int width, const float* norm, float eps, float* out, void* stream);
 
 class PromptPath {
@@ -109,7 +112,8 @@ public:
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
-               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
+               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st,
+               bool use_side = false);
     /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
     void latent(const float* lat, int rows, cudaStream_t st);
     const void* lat_planes() const { return xq_lat_; }
@@ -133,7 +137,7 @@ public:
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
-                 cudaStream_t st);
+                 cudaStream_t st, bool use_side = false);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
@@ -159,6 +163,9 @@ private:
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
+    void* side_blas_ = nullptr;                      // dedicated cuBLAS handle for async moe_route on side_
+    void* side_blas_ws_ = nullptr;                   // 4 MiB
+    uint16_t* side_xb_ = nullptr;                    // BF16 input rows for async moe_route on side_
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
     void* mlp_xq_h_ = nullptr;   // dedicated MXFP8 hidden planes for TP Rank 0 shared_expert overlap
