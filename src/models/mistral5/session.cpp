@@ -347,7 +347,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                 rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs);
                 rok = rok && cudaMalloc(&b.tp_gseg[r], (size_t) bk::kWindowSegsMax * sizeof(GdpSeg)) == cudaSuccess;
                 rok = rok && cudaHostAlloc((void**) &b.tp_gseg_h[r], (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg),
-                                           cudaHostAllocDefault) == cudaSuccess;
+                                           cudaHostAllocPortable) == cudaSuccess;
             }
             if (rok && tp_head_sharded) rok = cudaMalloc(&b.tp_logits[r], lbytes) == cudaSuccess;
             if (!rok) {
@@ -365,7 +365,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
             err = "cannot create an event";
             return false;
         }
-    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocPortable) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
         return false;
@@ -504,7 +504,7 @@ bool Session::init(std::string& err) {
     }
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }

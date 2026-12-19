@@ -98,6 +98,16 @@ struct TablePtrs {
     const uint8_t* p[TpAllReduce::kMaxRanks];
 };
 
+__global__ void tp_gather_2d_push_kernel(const float4* __restrict__ src, float4* __restrict__ dst0,
+                                         int rows, int64_t shard4, int64_t full4, int64_t col_off4) {
+    const int64_t total4 = (int64_t) rows * shard4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t row = idx / shard4;
+    const int64_t col = idx - row * shard4;
+    dst0[row * full4 + col_off4 + col] = src[idx];
+}
+
 __global__ void gather_table_rows_p2p_kernel(TablePtrs tab, int n_ranks, int64_t rows_per_rank, int64_t row_bytes,
                                              const int32_t* __restrict__ ids, int64_t k, uint8_t* __restrict__ dst) {
     const int64_t r = blockIdx.x;
@@ -468,33 +478,34 @@ void TpAllReduce::broadcast_large(const float* src0, float* const* dst, void* co
 
 void TpAllReduce::gather_rows_2d(const float* const* src, float* dst0, void* const* streams, int rows, int64_t shard_cols) {
     if (rows <= 0 || shard_cols <= 0) return;
+    if ((shard_cols & 3) != 0) throw std::runtime_error("mistral5 tp_gather_rows_2d: unaligned shard_cols " + std::to_string(shard_cols));
     int prev = 0;
     cudaGetDevice(&prev);
-    const int64_t full_cols = shard_cols * n_ranks_;
-    const size_t src_pitch = (size_t) shard_cols * sizeof(float);
-    const size_t dst_pitch = (size_t) full_cols * sizeof(float);
-    const size_t width_bytes = src_pitch;
+    const int64_t shard4 = shard_cols >> 2;
+    const int64_t full4 = shard4 * n_ranks_;
+    const int64_t total4 = (int64_t) rows * shard4;
+    const unsigned blocks = (unsigned) ((total4 + 255) / 256);
 
-    // Copy rank 0's slice locally on stream 0, and P2P-push each peer rank's slice directly into dst0!
-    cudaSetDevice(dev_[0]);
-    const cudaStream_t s0 = (cudaStream_t) streams[0];
-    cudaMemcpy2DAsync(dst0, dst_pitch, src[0], src_pitch, width_bytes, (size_t) rows, cudaMemcpyDeviceToDevice, s0);
-
-    for (int r = 1; r < n_ranks_; ++r) {
+    for (int r = 0; r < n_ranks_; ++r) {
         cudaSetDevice(dev_[r]);
         const cudaStream_t st = (cudaStream_t) streams[r];
-        if (rows == 1) {
-            cudaMemcpyPeerAsync(dst0 + (size_t) r * shard_cols, dev_[0], src[r], dev_[r], width_bytes, st);
-        } else {
-            // cudaMemcpy2DAsync works across P2P-enabled GPUs with cudaMemcpyDeviceToDevice.
-            cudaMemcpy2DAsync(dst0 + (size_t) r * shard_cols, dst_pitch, src[r], src_pitch, width_bytes, (size_t) rows,
-                              cudaMemcpyDeviceToDevice, st);
+        tp_gather_2d_push_kernel<<<blocks, 256, 0, st>>>(
+            reinterpret_cast<const float4*>(src[r]), reinterpret_cast<float4*>(dst0),
+            rows, shard4, full4, (int64_t) r * shard4);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            cudaSetDevice(prev);
+            throw std::runtime_error(std::string("mistral5 tp_gather_rows_2d: ") + cudaGetErrorString(e));
         }
-        cudaEventRecord((cudaEvent_t) ev_gather_[r], st);
+        if (r > 0) cudaEventRecord((cudaEvent_t) ev_gather_[r], st);
     }
 
     cudaSetDevice(dev_[0]);
+    const cudaStream_t s0 = (cudaStream_t) streams[0];
     for (int r = 1; r < n_ranks_; ++r) cudaStreamWaitEvent(s0, (cudaEvent_t) ev_gather_[r], 0);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        cudaSetDevice(prev);
+        throw std::runtime_error(std::string("mistral5 tp_gather_rows_2d wait: ") + cudaGetErrorString(e));
+    }
     cudaSetDevice(prev);
 }
 

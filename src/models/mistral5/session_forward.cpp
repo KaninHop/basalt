@@ -130,6 +130,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
+    if (ok) ok = check(err);
     ex->issue_copies();
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
