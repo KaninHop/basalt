@@ -9,6 +9,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/models/mistral5/tp_allreduce.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
@@ -149,7 +150,29 @@ public:
     /// borrows instead.
     uint64_t prompt_room() const;
 
+    // Phase 1 Tensor Parallelism (MISTRAL5_TP=2|4): shards 32 GDP, 4 Dense MLP, 28 Shared Experts, and LM Head across
+    // `tp_size_` SM120 P2P GPUs while keeping 8 SDSA layers + MTP block on rank 0.
+    int tp_size() const { return tp_size_; }
+    int tp_dev(int r) const { return tp_dev_[r]; }
+    bool tp_head_sharded() const { return tp_head_sharded_; }
+    const std::vector<BlockWeights>& tp_blocks(int r) const { return r == 0 ? blocks_ : tp_blocks_[r]; }
+    const Mx8& tp_head(int r) const { return r == 0 ? head_ : tp_head_[r]; }
+    const float* tp_readout(int r) const { return r == 0 ? readout_ : tp_readout_[r]; }
+    const float* tp_output_norm(int r) const { return r == 0 ? output_norm_ : tp_output_norm_[r]; }
+    cudaStream_t tp_stream(int r) const { return r == 0 ? stream_ : tp_streams_[r]; }
+    TpAllReduce* tp_ar() const { return tp_ar_.get(); }
+    GdpShape tp_gdp_shape() const {
+        GdpShape s = pack_.geo.gdp;
+        s.heads /= tp_size_;
+        return s;
+    }
+
 private:
+    struct ColShard {
+        uint64_t off = 0;
+        int64_t rows = 0, full_K = 0;
+        void* dst[TpAllReduce::kMaxRanks] = {};
+    };
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
@@ -157,6 +180,17 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    void* device_buf_on(int rank, uint64_t bytes);
+    float* small_on(int rank, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
+    float* small_slice_on(int rank, const std::string& name, uint64_t elem_off, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
+    bool mx8_row_slice_on(int rank, const std::string& name, int64_t full_rows, int64_t row_off, int64_t rows, int64_t K,
+                          core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8_col_shard_n(const std::string& name, int64_t rows, int64_t full_K, Mx8* out_m, std::vector<ColShard>& shards, std::string& err);
+    bool ports_on(int rank, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
+    bool gdp_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
+                  std::vector<ColShard>& shards, std::string& err);
+    bool moe_tp_n(const std::string& b, int layer, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
+                  std::vector<ColShard>& shards, std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
@@ -198,6 +232,17 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
     mutable core::SharedKvPool kv_pool_;
+
+    int tp_size_ = 1;
+    int tp_dev_[TpAllReduce::kMaxRanks] = {0, -1, -1, -1};
+    bool tp_head_sharded_ = false;
+    std::vector<void*> tp_dev_bufs_[TpAllReduce::kMaxRanks];
+    std::vector<BlockWeights> tp_blocks_[TpAllReduce::kMaxRanks];
+    Mx8 tp_head_[TpAllReduce::kMaxRanks];
+    float* tp_readout_[TpAllReduce::kMaxRanks] = {};
+    float* tp_output_norm_[TpAllReduce::kMaxRanks] = {};
+    cudaStream_t tp_streams_[TpAllReduce::kMaxRanks] = {};
+    std::unique_ptr<TpAllReduce> tp_ar_;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,6 +56,7 @@ void rms_norm_rows(const float* x, int rows, int width, const float* norm, float
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
+    static constexpr int kTpMaxChunk = 2048;  // bounds TpPrompt + PeerEp VRAM cleanly inside peer reserve
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
@@ -119,6 +121,14 @@ public:
     /// Final RMSNorm of `ep_part_main_` into `latn` after `experts_ep_start`. Returns true when handled.
     bool experts_ep_finish(int rows, const float* norm, float eps, float* latn, cudaStream_t st);
     bool peer_ep_active() const { return peer_ep_; }
+    const int32_t* io_host() const { return io_h_; }
+    // TP=2/4 dense prefill helpers (ranks 1..tp_size-1).
+    TpWork& tp_work(int r);
+    void tp_stage_tokens(int r, int rows, cudaStream_t st);
+    void tp_mx8(int r, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void tp_mlp(int r, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
+    void tp_bf16(int r, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                 cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -223,6 +233,22 @@ private:
     void* ep_tmp_lat_ = nullptr;                     // [act_bytes(ep_chunk_, LT)] on main card
     const float* ep_lat_src_ = nullptr;              // source FP32 latent rows passed to latent()
     cudaEvent_t ep_ev_ready_ = nullptr;              // recorded on caller stream before peer cards pull slice inputs
+
+    // Per-rank dense prompt workspace for TP=2/4 (ranks 1..tp_size-1).
+    struct TpPrompt {
+        TpWork w;
+        void* blas = nullptr;                        // cublasHandle_t (created once in init)
+        void* blas_ws = nullptr;                     // 16 MiB
+        void* xq = nullptr;                          // MXFP8 planes of widest input
+        void* xq_h = nullptr;                        // MXFP8 planes of MLP/shexp hidden
+        uint16_t* xb = nullptr;                      // BF16 input rows
+        int32_t* bounds1 = nullptr;
+        int32_t* blk1 = nullptr;
+        int plan_rows = 0;
+        std::vector<void*> bufs;
+    };
+    TpPrompt tp_[TpAllReduce::kMaxRanks];
+    void tp_plan_rows(int r, int rows, cudaStream_t st);
 };
 
 }  // namespace basalt::models::mistral5

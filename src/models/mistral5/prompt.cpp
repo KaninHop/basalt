@@ -28,6 +28,7 @@ namespace mx = basalt::prefill::mxfp8;
 namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
+constexpr uint64_t kTpBlasWorkspace = 16ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
@@ -46,6 +47,14 @@ PromptPath::~PromptPath() {
     close_peer_ep();
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
+    for (int r = 1; r < m_.tp_size(); ++r) {
+        if (tp_[r].blas) {
+            cudaSetDevice(m_.tp_dev(r));
+            cublasDestroy((cublasHandle_t) tp_[r].blas);
+            tp_[r].blas = nullptr;
+        }
+    }
+    if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
@@ -138,6 +147,18 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    for (int r = 1; r < m_.tp_size(); ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        cublasHandle_t th = nullptr;
+        if (cublasCreate(&th) != CUBLAS_STATUS_SUCCESS) {
+            cudaSetDevice(m_.device());
+            err = "cannot open cuBLAS for TP prompt path on GPU " + std::to_string(m_.tp_dev(r));
+            return false;
+        }
+        cublasSetMathMode(th, CUBLAS_DEFAULT_MATH);
+        tp_[r].blas = th;
+    }
+    if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     return open_bounce(err);
 }
 
@@ -187,10 +208,46 @@ cudaError_t PromptPath::alloc_all() {
         return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
+    if (m_.tp_size() > 1) {
+        const int N = m_.tp_size();
+        const int64_t tp_wide_h = std::max<int64_t>(g.n_ff / N, 4096 / N);
+        const int64_t tp_wide_in = std::max<int64_t>(g.n_embd, g.gdp.out_cols() / N);
+        for (int r = 1; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            TpPrompt& tp = tp_[r];
+            bool rok = tp_work_alloc(tp.w, g, N, rows_, true, tp.bufs);
+            auto ta = [&](size_t b) { return core::device_take(tp.bufs, b, rok); };
+            tp.xq = ta(mx::act_bytes(R, tp_wide_in));
+            tp.xq_h = ta(mx::act_bytes(R, tp_wide_h));
+            tp.xb = (uint16_t*) ta((size_t) R * g.n_embd * 2);
+            tp.bounds1 = (int32_t*) ta(8);
+            tp.blk1 = (int32_t*) ta(8);
+            tp.blas_ws = ta(kTpBlasWorkspace);
+            tp.plan_rows = 0;
+            if (!rok) {
+                const cudaError_t st = cudaGetLastError();
+                cudaSetDevice(m_.device());
+                return st == cudaSuccess ? cudaErrorMemoryAllocation : st;
+            }
+        }
+        cudaSetDevice(m_.device());
+    }
     return cudaSuccess;
 }
 
 void PromptPath::free_all() {
+    for (int r = 1; r < m_.tp_size(); ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        TpPrompt& tp = tp_[r];
+        for (void* p : tp.bufs) cudaFree(p);
+        tp.bufs.clear();
+        tp_work_free(tp.w);
+        tp.xq = tp.xq_h = tp.blas_ws = nullptr;
+        tp.xb = nullptr;
+        tp.bounds1 = tp.blk1 = nullptr;
+        tp.plan_rows = 0;
+    }
+    if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     if (staging_) cudaFree(staging_);
@@ -211,8 +268,9 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
-    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk (kTpMaxChunk under TP=2/4)
+    const int cap_chunk = m_.tp_size() > 1 ? kTpMaxChunk : kMaxChunk;
+    if (!began_) fit_ = cap_chunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
@@ -308,7 +366,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (most > 0 && rows > rows_) {
+    if (m_.tp_size() == 1 && most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
@@ -399,6 +457,11 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
     cudaStreamSynchronize(st);
+    for (int r = 1; r < m_.tp_size(); ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        cudaStreamSynchronize(m_.tp_stream(r));
+    }
+    if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     cudaStreamSynchronize(copy_);
     close_peer_ep();
     free_all();
@@ -752,8 +815,10 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
             continue;
         }
         int fit = 0;
+        const uint64_t tp_headroom = (m_.tp_size() > 1 && c + 1 < (size_t) m_.tp_size()) ? (288ull << 20) : 0;
         for (const int cand : {4096, 2048, 1024, 512}) {
-            if (peer_ep_card_bytes(g, cand) + (128ull << 20) <= free_b) {
+            if (m_.tp_size() > 1 && cand > kTpMaxChunk) continue;
+            if (peer_ep_card_bytes(g, cand) + (128ull << 20) + tp_headroom <= free_b) {
                 fit = cand;
                 break;
             }
@@ -930,6 +995,65 @@ bool PromptPath::experts_ep_finish(int rows, const float* norm, float eps, float
     if (!peer_ep_) return false;
     rms_norm_rows(ep_part_main_, rows, m_.geo().n_latent, norm, eps, latn, st);
     return true;
+}
+
+TpWork& PromptPath::tp_work(int r) { return tp_[r].w; }
+
+void PromptPath::tp_stage_tokens(int r, int rows, cudaStream_t st) {
+    cudaMemcpyAsync(tp_[r].w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+}
+
+void PromptPath::tp_plan_rows(int r, int rows, cudaStream_t st) {
+    TpPrompt& tp = tp_[r];
+    if (rows == tp.plan_rows) return;
+    const int32_t b[2] = {0, rows};
+    cudaMemcpyAsync(tp.bounds1, b, 8, cudaMemcpyHostToDevice, st);
+    mx::plan_blocks(tp.bounds1, 1, tp.blk1, st);
+    tp.plan_rows = rows;
+}
+
+void PromptPath::tp_mx8(int r, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    TpPrompt& tp = tp_[r];
+    tp_plan_rows(r, rows, st);
+    mx::quantize_tokens(x, rows, m.K, m.K, tp.xq, st);
+    mx::Product p;
+    p.base = m.w, p.w_rows = m.rows, p.w_cols = m.K, p.n = 1;
+    p.act = tp.xq, p.act_rows = rows;
+    p.bounds = tp.bounds1, p.blk_off = tp.blk1, p.blocks = mx::max_blocks(rows, 1);
+    p.dst = y, p.ld_dst = m.rows;
+    mx::run(p, st);
+}
+
+void PromptPath::tp_mlp(int r, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    TpPrompt& tp = tp_[r];
+    tp_plan_rows(r, rows, st);
+    mx::quantize_tokens(x, rows, up.K, up.K, tp.xq, st);
+    mx::Product u;
+    u.base = up.w, u.w_rows = up.rows, u.w_cols = up.K, u.n = 1;
+    u.act = tp.xq, u.act_rows = rows;
+    u.bounds = tp.bounds1, u.blk_off = tp.blk1, u.blocks = mx::max_blocks(rows, 1);
+    u.relu2_act = tp.xq_h, u.relu2_rows = rows, u.relu2_cap = m_.geo().clamp;
+    mx::run(u, st);
+    mx::Product d;
+    d.base = down.w, d.w_rows = down.rows, d.w_cols = down.K, d.n = 1;
+    d.act = tp.xq_h, d.act_rows = rows;
+    d.bounds = tp.bounds1, d.blk_off = tp.blk1, d.blocks = mx::max_blocks(rows, 1);
+    d.dst = y, d.ld_dst = down.rows;
+    mx::run(d, st);
+}
+
+void PromptPath::tp_bf16(int r, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                         cudaStream_t st) {
+    TpPrompt& tp = tp_[r];
+    bk::f32_to_bf16_bulk(x, tp.xb, (int64_t) rows * K, st);
+    const cublasHandle_t h = (cublasHandle_t) tp.blas;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, tp.blas_ws, kTpBlasWorkspace);
+    const float one = 1.0f, zero = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          tp.xb, CUDA_R_16BF, (int) K, &zero, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 tp prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 }  // namespace basalt::models::mistral5

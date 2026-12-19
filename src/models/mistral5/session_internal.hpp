@@ -97,6 +97,21 @@ struct Drafts {
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 class Session;
 
+/// Lightweight per-rank dense scratch for TP=2/4 peers (ranks 1..N-1 hold NO SDSA, NO MoE, NO router scratch).
+struct TpWork {
+    int R = 0;
+    float *streams = nullptr;              // [R][kStreams][E]
+    float *xa = nullptr, *xf = nullptr;    // [R][E]
+    float *upd = nullptr, *hn = nullptr;   // [R][E]
+    float *proj = nullptr;                 // [R][tp_gdp.conv_cols() + tp_gdp.out_cols()]
+    float *conv = nullptr, *ab = nullptr;  // [R][tp_gdp.conv_cols()], [R][tp_gdp.heads*(1+n+rec_n)]
+    float *go = nullptr, *gn = nullptr;    // [R][tp_gdp.out_cols()]
+    float *ffh = nullptr;                  // [R][max(n_ff/N, sf/N)]
+    void* xq = nullptr;                    // q8_1 rows of widest dense TP input
+    int32_t* io = nullptr;                 // [2 * R] tokens/positions
+    std::vector<void*> bufs;
+};
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -104,6 +119,14 @@ struct BatchScratch {
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    // TP=2/4 peer scratch (allocated on tp_dev_[1..tp_size-1] when tp_size > 1)
+    int tp_size = 1;
+    int tp_dev[TpAllReduce::kMaxRanks] = {};
+    TpWork tp_solo[TpAllReduce::kMaxRanks];
+    TpWork tp_batch[TpAllReduce::kMaxRanks];
+    GdpSeg* tp_gseg[TpAllReduce::kMaxRanks] = {};
+    GdpSeg* tp_gseg_h[TpAllReduce::kMaxRanks] = {};
+    float* tp_logits[TpAllReduce::kMaxRanks] = {};   // [max(kRows, batch_rows)][V/N] for vocab-parallel LM head
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
     /// probabilities [kMaxDrafts][slots][kLogprobStride].
@@ -139,7 +162,10 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
+                int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false);
+bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs);
+void tp_work_free(TpWork& tw);
 
 class Session final : public model::BatchSession {
 public:
@@ -251,6 +277,7 @@ private:
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -305,6 +332,13 @@ private:
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
+    // Per-rank sharded GDP states for TP=2/4 peers (ranks 1..tp_size-1, allocated on m_.tp_dev(r)).
+    float *tp_gs_[TpAllReduce::kMaxRanks] = {}, *tp_gs_win_[TpAllReduce::kMaxRanks] = {};
+    float *tp_gconv_[TpAllReduce::kMaxRanks] = {};
+    float *tp_rec_in_[TpAllReduce::kMaxRanks] = {}, *tp_rec_conv_[TpAllReduce::kMaxRanks] = {};
+    float *tp_rec_ab_[TpAllReduce::kMaxRanks] = {};
+    size_t tp_gs_floats_ = 0;
+    std::vector<void*> tp_bufs_[TpAllReduce::kMaxRanks];
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct

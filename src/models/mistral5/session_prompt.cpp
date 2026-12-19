@@ -44,11 +44,46 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
+            const int n = n_of(s);
+            const int N = m_.tp_size();
             if (embeds) {
-                cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
-                replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
+                cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_);
+                replicate_streams(w.hn, n, E, w.streams, stream_);
+                if (N > 1) {
+                    float* dsts[TpAllReduce::kMaxRanks] = {};
+                    void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                    for (int r = 1; r < N; ++r) {
+                        dsts[r] = prompt_->tp_work(r).hn;
+                        vst[r] = m_.tp_stream(r);
+                    }
+                    m_.tp_ar()->broadcast(w.hn, dsts, vst, (int64_t) n * E);
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        replicate_streams(dsts[r], n, E, prompt_->tp_work(r).streams, m_.tp_stream(r));
+                    }
+                    cudaSetDevice(m_.device());
+                }
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                embed_streams(m_.embedding(), w.io, n, E, w.streams, stream_);
+                if (N > 1) {
+                    if (m_.embedding_host()) {
+                        for (int r = 1; r < N; ++r) {
+                            cudaSetDevice(m_.tp_dev(r));
+                            const cudaStream_t st = m_.tp_stream(r);
+                            prompt_->tp_stage_tokens(r, n, st);
+                            embed_streams(m_.embedding(), prompt_->tp_work(r).io, n, E, prompt_->tp_work(r).streams, st);
+                        }
+                        cudaSetDevice(m_.device());
+                    } else {
+                        float* dsts[TpAllReduce::kMaxRanks] = {};
+                        void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                        for (int r = 1; r < N; ++r) {
+                            dsts[r] = prompt_->tp_work(r).streams;
+                            vst[r] = m_.tp_stream(r);
+                        }
+                        m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) n * kStreams * E);
+                    }
+                }
             }
         }
         prompt_->start(stream_);

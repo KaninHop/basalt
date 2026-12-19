@@ -247,10 +247,60 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
 
+bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs) {
+    tw = TpWork{};
+    tw.R = R;
+    GdpShape gs = g.gdp;
+    gs.heads /= tp_size;
+    const int64_t E = g.n_embd;
+    const int64_t cc = gs.conv_cols(), oc = gs.out_cols();
+    const int64_t ff_shard = g.n_ff / tp_size;
+    const int64_t wide_ff = std::max<int64_t>(ff_shard, 4096 / tp_size);
+    const int64_t wide_q8 = std::max<int64_t>({E, wide_ff, oc});
+    bool ok = true;
+    auto f = [&](int64_t n) { return (float*) core::device_take(bufs, (size_t) std::max<int64_t>(n, 4) * 4, ok); };
+    tw.streams = f((int64_t) R * kStreams * E);
+    tw.xa = f((int64_t) R * E);
+    tw.xf = chunk ? tw.xa : f((int64_t) R * E);
+    tw.upd = f((int64_t) R * E);
+    tw.hn = chunk ? tw.xa : f((int64_t) R * E);
+    tw.proj = f((int64_t) R * (cc + oc));
+    tw.conv = f((int64_t) R * cc);
+    tw.ab = f((int64_t) R * gs.heads * (1 + gs.n + (chunk ? gs.rec_n() : 0)));
+    tw.go = f((int64_t) R * oc);
+    tw.gn = f((int64_t) R * oc);
+    tw.ffh = chunk ? nullptr : f((int64_t) R * wide_ff);
+    tw.xq = chunk ? nullptr : core::device_take(bufs, q8_bytes(R, wide_q8), ok);
+    tw.io = (int32_t*) core::device_take(bufs, (size_t) 2 * R * 4, ok);
+    return ok;
+}
+
+void tp_work_free(TpWork& tw) {
+    for (void* p : tw.bufs) cudaFree(p);
+    tw.bufs.clear();
+    tw = TpWork{};
+}
+
 BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
     shared.graphs.clear();
+    for (int r = 1; r < tp_size; ++r) {
+        cudaSetDevice(tp_dev[r]);
+        tp_work_free(tp_solo[r]);
+        tp_work_free(tp_batch[r]);
+        if (tp_gseg[r]) cudaFree(tp_gseg[r]);
+        if (tp_logits[r]) cudaFree(tp_logits[r]);
+        if (tp_gseg_h[r]) cudaFreeHost(tp_gseg_h[r]);
+        tp_gseg[r] = nullptr;
+        tp_logits[r] = nullptr;
+        tp_gseg_h[r] = nullptr;
+    }
+    if (tp_size > 1) cudaSetDevice(tp_dev[0]);
+    if (tp_logits[0]) {
+        cudaFree(tp_logits[0]);
+        tp_logits[0] = nullptr;
+    }
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
@@ -259,8 +309,12 @@ BatchScratch::~BatchScratch() {
     if (picks_h) cudaFreeHost(picks_h);
 }
 
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
+                int tp_size, const int* tp_devs, bool tp_head_sharded) {
     b.shared.set_slots(slots);
+    b.tp_size = tp_size;
+    if (tp_devs)
+        for (int r = 0; r < tp_size; ++r) b.tp_dev[r] = tp_devs[r];
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     lay_work(b.solo, g, kRows, context, a);
@@ -276,6 +330,34 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         cudaGetLastError();
         err = "out of device memory for the sessions' shared scratch";
         return false;
+    }
+    if (tp_size > 1) {
+        const int prev = b.tp_dev[0];
+        const int lrows = std::max(kRows, rows);
+        const size_t lbytes = (size_t) lrows * (size_t) (g.n_vocab / tp_size) * sizeof(float);
+        if (tp_head_sharded && cudaMalloc(&b.tp_logits[0], lbytes) != cudaSuccess) {
+            cudaGetLastError();
+            err = "out of device memory for TP rank 0 logit shard";
+            return false;
+        }
+        for (int r = 1; r < tp_size; ++r) {
+            cudaSetDevice(b.tp_dev[r]);
+            bool rok = tp_work_alloc(b.tp_solo[r], g, tp_size, kRows, false, b.tp_solo[r].bufs);
+            if (rok && rows > 0) {
+                rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs);
+                rok = rok && cudaMalloc(&b.tp_gseg[r], (size_t) bk::kWindowSegsMax * sizeof(GdpSeg)) == cudaSuccess;
+                rok = rok && cudaHostAlloc((void**) &b.tp_gseg_h[r], (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg),
+                                           cudaHostAllocDefault) == cudaSuccess;
+            }
+            if (rok && tp_head_sharded) rok = cudaMalloc(&b.tp_logits[r], lbytes) == cudaSuccess;
+            if (!rok) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                err = "out of device memory for TP peer scratch on GPU " + std::to_string(b.tp_dev[r]);
+                return false;
+            }
+        }
+        cudaSetDevice(prev);
     }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
@@ -326,14 +408,30 @@ bool Mistral5Model::shared_init(std::string& err) {
         err = "cannot create an event";
         return false;
     }
+    for (int r = 1; r < tp_size_; ++r) {
+        cudaSetDevice(tp_dev_[r]);
+        if (cudaStreamCreateWithFlags(&tp_streams_[r], cudaStreamNonBlocking) != cudaSuccess) {
+            cudaSetDevice(device_);
+            err = "cannot create TP stream on GPU " + std::to_string(tp_dev_[r]);
+            return false;
+        }
+    }
+    if (tp_size_ > 1) cudaSetDevice(device_);
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, tp_size_, tp_dev_, tp_head_sharded_);
 }
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    for (int r = 1; r < m_.tp_size(); ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        cudaStreamSynchronize(m_.tp_stream(r));
+        for (void* p : tp_bufs_[r]) cudaFree(p);
+        tp_bufs_[r].clear();
+    }
+    if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
@@ -377,6 +475,33 @@ bool Session::init(std::string& err) {
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
+    if (m_.tp_size() > 1) {
+        const GdpShape tgs = m_.tp_gdp_shape();
+        const int ng = g_.gdp_layers();
+        const int64_t cc = tgs.conv_cols(), ab = (int64_t) tgs.heads * (1 + tgs.n);
+        const int64_t sf = (int64_t) tgs.heads * kGdpV * kGdpK;
+        tp_gs_floats_ = (size_t) ng * (size_t) sf;
+        tp_gs_[0] = gs_, tp_gs_win_[0] = gs_win_, tp_gconv_[0] = gconv_;
+        tp_rec_in_[0] = rec_in_, tp_rec_conv_[0] = rec_conv_, tp_rec_ab_[0] = rec_ab_;
+        for (int r = 1; r < m_.tp_size(); ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            bool ok = true;
+            auto f = [&](int64_t n) { return (float*) core::device_take(tp_bufs_[r], (size_t) n * 4, ok); };
+            tp_gs_[r] = f(ng * sf);
+            tp_gs_win_[r] = f(ng * sf);
+            tp_gconv_[r] = f((int64_t) ng * (tgs.conv - 1) * cc);
+            tp_rec_in_[r] = f((int64_t) ng * kRows * cc);
+            tp_rec_conv_[r] = f((int64_t) ng * kRows * cc);
+            tp_rec_ab_[r] = f((int64_t) ng * kRows * ab);
+            if (!ok) {
+                cudaGetLastError();
+                cudaSetDevice(m_.device());
+                err = "out of device memory for TP GDP state on GPU " + std::to_string(m_.tp_dev(r));
+                return false;
+            }
+        }
+        cudaSetDevice(m_.device());
+    }
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
@@ -419,8 +544,19 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
-        cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-        cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        if (m_.tp_size() > 1) {
+            const GdpShape tgs = m_.tp_gdp_shape();
+            for (int r = 0; r < m_.tp_size(); ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                const cudaStream_t st = m_.tp_stream(r);
+                cudaMemsetAsync(r == 0 ? gs_ : tp_gs_[r], 0, tp_gs_floats_ * 4, st);
+                cudaMemsetAsync(r == 0 ? gconv_ : tp_gconv_[r], 0, (size_t) g_.gdp_layers() * (tgs.conv - 1) * tgs.conv_cols() * 4, st);
+            }
+            cudaSetDevice(m_.device());
+        } else {
+            cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
+            cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        }
         return true;
     }
     if (win_rows_ == 0) {
@@ -438,18 +574,44 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
-    const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
-        if (!win_inplace_) cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (m_.tp_size() > 1) {
+        const GdpShape tgs = m_.tp_gdp_shape();
+        const int64_t cc = tgs.conv_cols(), abw = (int64_t) tgs.heads * (1 + tgs.n);
+        const size_t sf = (size_t) tgs.heads * kGdpV * kGdpK;
+        for (int r = 0; r < m_.tp_size(); ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const cudaStream_t st = m_.tp_stream(r);
+            float* r_gs = r == 0 ? gs_ : tp_gs_[r];
+            float* r_gsw = r == 0 ? gs_win_ : tp_gs_win_[r];
+            float* r_gc = r == 0 ? gconv_ : tp_gconv_[r];
+            float* r_ri = r == 0 ? rec_in_ : tp_rec_in_[r];
+            float* r_rc = r == 0 ? rec_conv_ : tp_rec_conv_[r];
+            float* r_ra = r == 0 ? rec_ab_ : tp_rec_ab_[r];
+            if (n == win_rows_) {
+                if (!win_inplace_) cudaMemcpyAsync(r_gs, r_gsw, tp_gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
+            } else {
+                for (const BlockWeights& b : m_.tp_blocks(r))
+                    if (b.b.kind == Kind::Gdp)
+                        gdp_scan(r_rc + (size_t) b.state * kRows * cc, r_ra + (size_t) b.state * kRows * abw, abw,
+                                 r_gs + (size_t) b.state * sf, r_gs + (size_t) b.state * sf, n, tgs, nullptr, st);
+            }
+            gdp_conv_commit(r_ri, cc, (int64_t) kRows * cc, r_gc, g_.gdp_layers(), n, tgs, st);
+        }
+        cudaSetDevice(m_.device());
     } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        const GdpShape& gs = g_.gdp;
+        const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+        if (n == win_rows_) {
+            if (!win_inplace_) cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        } else {
+            for (const BlockWeights& b : m_.blocks())
+                if (b.b.kind == Kind::Gdp)
+                    gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                             gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        }
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

@@ -100,6 +100,20 @@ void Session::stage_row_kv(int slot, bool mtp) {
                        segs_[i].rows};
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+    if (m_.tp_size() > 1) {
+        for (int r = 1; r < m_.tp_size(); ++r) {
+            GdpSeg* tgs = b.tp_gseg_h[r] + (size_t) slot * basalt::kernels::kWindowSegsMax;
+            for (size_t i = 0; i < segs_.size(); ++i) {
+                const Session& t = *segs_[i].s;
+                tgs[i] = GdpSeg{t.tp_gconv_[r], t.tp_rec_in_[r], t.tp_rec_conv_[r], t.tp_rec_ab_[r],
+                                t.tp_gs_[r], segs_[i].rows == 1 ? t.tp_gs_[r] : t.tp_gs_win_[r],
+                                segs_[i].row0, segs_[i].rows};
+            }
+            cudaSetDevice(m_.tp_dev(r));
+            cudaMemcpyAsync(b.tp_gseg[r], tgs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, m_.tp_stream(r));
+        }
+        cudaSetDevice(m_.device());
+    }
 }
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
@@ -107,8 +121,36 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        const int N = m_.tp_size();
+        if (N > 1) {
+            BatchScratch& b = m_.batch();
+            const int E = g_.n_embd;
+            const int slot = (int) ((b.stage_n - 1) % kStage);
+            const int32_t* io_src = b.io_h + (size_t) slot * 2 * b.w.R;
+            embed_streams(m_.embedding(), w.io, v.w.rows, E, w.streams, stream_);
+            if (m_.embedding_host()) {
+                for (int r = 1; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    TpWork& tw = b.tp_batch[r];
+                    const cudaStream_t st = m_.tp_stream(r);
+                    cudaMemcpyAsync(tw.io, io_src, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+                    embed_streams(m_.embedding(), tw.io, v.w.rows, E, tw.streams, st);
+                }
+                cudaSetDevice(m_.device());
+            } else {
+                float* dsts[TpAllReduce::kMaxRanks] = {};
+                void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                for (int r = 1; r < N; ++r) {
+                    dsts[r] = b.tp_batch[r].streams;
+                    vst[r] = m_.tp_stream(r);
+                }
+                m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) v.w.rows * kStreams * E);
+            }
+            body_tp(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        } else {
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
