@@ -659,7 +659,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) H));
     const float attn_scale = 1.0f / std::sqrt((float) g_.head_dim);
     const size_t q8_row_bytes_h = (size_t) (g_.n_head / N) * (size_t) (g_.head_dim / 32) * 36;
-    const bool rotate_nvfp4 = m_.kv_fmt() == KvFmt::Nvfp4;
+    const bool rotate_nvfp4 = m_.kv_fmt() == KvFmt::Nvfp4 || m_.kv_fmt() == KvFmt::Fp8K4V;
 
     BatchScratch& bs = m_.batch();
     TpWork* tw[TpAllReduce::kMaxRanks] = {};

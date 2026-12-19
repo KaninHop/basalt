@@ -155,4 +155,15 @@ void rms_norm_rows(const float* x, int rows, int width, const float* norm, float
     rms_norm_rows_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, width, norm, eps, out);
 }
 
+void warm_peer_prefill_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, filter_owner_ids_kernel);
+    (void) cudaFuncGetAttributes(&fa, weighted_sum_masked_kernel);
+    (void) cudaFuncGetAttributes(&fa, add_f32_inplace_kernel);
+    (void) cudaFuncGetAttributes(&fa, weighted_sum_masked_bf16_kernel);
+    (void) cudaFuncGetAttributes(&fa, add_bf16_to_f32_inplace_kernel);
+    (void) cudaFuncGetAttributes(&fa, rms_norm_rows_kernel);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::models::mistral5

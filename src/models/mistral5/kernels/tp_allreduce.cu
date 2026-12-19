@@ -954,4 +954,35 @@ void TpAllReduce::sync_rank0_to_peers(void* const* streams) {
     cudaSetDevice(prev);
 }
 
+void TpAllReduce::warm_kernels() {
+    if (n_ranks_ < 2) return;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaFuncAttributes fa{};
+    for (int r = 0; r < n_ranks_; ++r) {
+        cudaSetDevice(dev_[r]);
+        (void) cudaFuncGetAttributes(&fa, tp_push_bf16_all_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_sum_bf16_all_kernel);
+        (void) cudaFuncGetAttributes(&fa, pack_f32_to_bf16_kernel);
+        (void) cudaFuncGetAttributes(&fa, unpack_bf16_to_f32_kernel);
+        (void) cudaFuncGetAttributes(&fa, init_f32_add_bf16_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_gather_2d_pull_kernel);
+        (void) cudaFuncGetAttributes(&fa, gather_table_rows_p2p_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_ag_push_q_iq_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_ag_unpack_q_iq_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_push_kernel<false>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_push_kernel<true>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<false, false, false>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<false, false, true>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<false, true, false>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<false, true, true>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<true, false, false>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<true, false, true>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<true, true, false>);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<true, true, true>);
+        (void) cudaGetLastError();
+    }
+    cudaSetDevice(prev);
+}
+
 }  // namespace basalt::models::mistral5

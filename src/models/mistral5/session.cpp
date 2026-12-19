@@ -100,7 +100,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
-KvFmt mtp_format(KvFmt kv) { return kv == KvFmt::Nvfp4 ? kv : KvFmt::Bf16; }
+KvFmt mtp_format(KvFmt kv) { return (kv == KvFmt::Nvfp4 || kv == KvFmt::Fp8K4V) ? kv : KvFmt::Bf16; }
 
 std::vector<uint64_t> sdsa_cell_sizes(const Geometry& g, KvFmt kv) {
     std::vector<uint64_t> per;

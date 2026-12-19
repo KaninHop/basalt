@@ -34,6 +34,8 @@ public:
     /// Initializes P2P staging buffers and hardware events across `n_ranks` (2..kMaxRanks) devices.
     bool init(const int* devs, int n_ranks, std::string& err);
     void destroy();
+    /// Preloads all TP collective kernels on every rank via cudaFuncGetAttributes to prevent lazy-loading deadlocks.
+    void warm_kernels();
 
     /// Non-spinning BF16-transport AllReduce across all ranks:
     ///   out[r][i] = sum_{k=0..n_ranks-1} (local[k][i] + (extra[k] ? extra[k][i] : 0))

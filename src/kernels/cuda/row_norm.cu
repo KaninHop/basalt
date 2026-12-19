@@ -209,4 +209,13 @@ void layernorm_affine_rows(const float* x, const float* w, const float* b, int n
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
+void warm_row_norm_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, rms_norm_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, hc_pre_rms_norm_kernel);
+    (void) cudaFuncGetAttributes(&fa, layernorm_affine_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, layernorm_rows_kernel);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::kernels

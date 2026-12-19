@@ -23,5 +23,7 @@ void layernorm_rows(const float* x, const float* w, const float* b, int n_tokens
 /// order: the arithmetic a host reference does term for term. One thread a row (n up to 4096).
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
                            void* stream);
+/// Preloads row-norm kernels on the current CUDA device (avoids lazy-load deadlocks under TP).
+void warm_row_norm_kernels();
 
 }  // namespace basalt::kernels

@@ -526,4 +526,17 @@ void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     launch<30>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void warm_mxfp8_mmvq_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 32, false, 8>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 32, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 8, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 32, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 16, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 8, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 4, 8, false, 16>);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::kernels

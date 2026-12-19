@@ -14,9 +14,12 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
@@ -621,7 +624,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
-    kv_ = req.kv == "nvfp4" ? KvFmt::Nvfp4 : req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_ = req.kv == "nvfp4" ? KvFmt::Nvfp4 : req.kv == "fp8k4v" ? KvFmt::Fp8K4V : req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
@@ -937,7 +940,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Nvfp4 ? "nvfp4" : kv_ == KvFmt::Fp8 ? "fp8" : "int8",
+                      kv_ == KvFmt::Nvfp4 ? "nvfp4" : kv_ == KvFmt::Fp8K4V ? "fp8k4v" : kv_ == KvFmt::Fp8 ? "fp8" : "int8",
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }
@@ -1142,6 +1145,23 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+    }
+    if (tp_size_ > 1) {
+        tp_ar_->warm_kernels();
+        for (int r = 0; r < tp_size_; ++r) {
+            cudaSetDevice(tp_dev_[r]);
+            warm_streams_kernels();
+            warm_ops_kernels();
+            warm_sdsa_kernels();
+            warm_peer_prefill_kernels();
+            basalt::kernels::warm_mxfp8_mmvq_kernels();
+            basalt::kernels::warm_native_quantize_q8_1_kernels();
+            basalt::kernels::warm_bf16_gemv_kernels();
+            basalt::kernels::warm_row_norm_kernels();
+            cudaDeviceSynchronize();
+        }
+        cudaSetDevice(device_);
+        basalt::log::info("basalt mistral5", "TP=%d: preloaded CUDA kernels across %d devices", tp_size_, tp_size_);
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

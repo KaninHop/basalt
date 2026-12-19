@@ -261,4 +261,12 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }
 
+void warm_streams_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, step_kernel);
+    (void) cudaFuncGetAttributes(&fa, step_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, relu2_q8_1_kernel);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::models::mistral5

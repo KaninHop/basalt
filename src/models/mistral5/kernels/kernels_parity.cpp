@@ -496,6 +496,17 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
         const uint8_t sc = row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (i >> 4)];
         return e2m1(c) * (double) e4m3(sc);
     }
+    if (f == KvFmt::Fp8K4V) {
+        if (part == 0) {
+            float s;
+            std::memcpy(&s, row + 384 + 4 * (i >> 7), 4);
+            return e4m3(row[i]) * (double) s;
+        }
+        const uint8_t b = row[256 + (i >> 1)];
+        const uint8_t c = (i & 1) ? (uint8_t) (b >> 4) : (uint8_t) (b & 15u);
+        const uint8_t sc = row[392 + (i >> 4)];
+        return e2m1(c) * (double) e4m3(sc);
+    }
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];
@@ -503,7 +514,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 }
 
 void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Nvfp4 ? "nvfp4" : fmt == KvFmt::Fp8 ? "fp8" : "int8";
+    const char* tag = fmt == KvFmt::Nvfp4 ? "nvfp4" : fmt == KvFmt::Fp8K4V ? "fp8k4v" : fmt == KvFmt::Fp8 ? "fp8" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;
     auto kv = rnd((size_t) P * ld, -3, 3, 41);
@@ -522,12 +533,12 @@ void test_sdsa(KvFmt fmt) {
         for (int part = 0; part < 2; ++part) {
             double refv[kSdsaHeadDim];
             for (int i = 0; i < D; ++i) refv[i] = kv[(size_t) p * ld + part * D + i];
-            if (fmt == KvFmt::Nvfp4) hadamard256(refv);
+            if (fmt == KvFmt::Nvfp4 || (fmt == KvFmt::Fp8K4V && part == 1)) hadamard256(refv);
             for (int i = 0; i < D; ++i)
                 qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - refv[i]));
         }
     std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
-    expect(qerr < (fmt == KvFmt::Nvfp4 ? 1.25 : fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
+    expect(qerr < (fmt == KvFmt::Nvfp4 || fmt == KvFmt::Fp8K4V ? 1.25 : fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
 
     // rows at the last positions, a selection of every other key for the rows past top_k
     std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
@@ -570,7 +581,7 @@ void test_sdsa(KvFmt fmt) {
                     a += sc[j] * kv_host(rows.data() + (size_t) keys[j] * kv_row_bytes(fmt), 1, i, fmt);
                 ov[i] = a / sum;
             }
-            if (fmt == KvFmt::Nvfp4) hadamard256(ov);
+            if (fmt == KvFmt::Nvfp4 || fmt == KvFmt::Fp8K4V) hadamard256(ov);
             for (int i = 0; i < D; ++i) oref[((size_t) r * heads + h) * D + i] = ov[i];
         }
     }
@@ -985,6 +996,7 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_sdsa(KvFmt::Nvfp4);
+        test_sdsa(KvFmt::Fp8K4V);
         test_vision();
         test_head_screen();
         if (do_bench) {

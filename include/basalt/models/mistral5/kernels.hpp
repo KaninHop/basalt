@@ -222,16 +222,19 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), BF16 (the MTP block's under FP8/int8), or NVFP4 (Hadamard-rotated K/V, E2M1 codes + E4M3 scale per 16 values).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3 };
-/// Bytes of one cached position: key then value, 256 values each, then scales (4 fp32 for FP8/int8, 32 E4M3 for NVFP4).
+/// 128 values), BF16 (the MTP block's under FP8/int8), NVFP4 (Hadamard-rotated K/V, E2M1 codes + E4M3 scale per 16 values),
+/// or Fp8K4V (unrotated FP8 E4M3 K + Hadamard-rotated NVFP4 V, padded to 16B alignment).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3, Fp8K4V = 4 };
+/// Bytes of one cached position: key then value, 256 values each, then scales (4 fp32 for FP8/int8, 32 E4M3 for NVFP4,
+/// 416B for Fp8K4V: [0..256) K E4M3, [256..384) V E2M1 packed, [384..392) 2xFP32 K scales, [392..408) 16xE4M3 V scales, pad 8B).
 #ifdef __CUDACC__
 __host__ __device__
 #endif
 constexpr size_t kv_row_bytes(KvFmt f) {
     return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim
          : f == KvFmt::Nvfp4 ? (size_t) kSdsaHeadDim + 2 * ((size_t) kSdsaHeadDim / 16)
-                             : 2 * (size_t) kSdsaHeadDim + 16;
+         : f == KvFmt::Fp8K4V ? (((size_t) kSdsaHeadDim + (size_t) kSdsaHeadDim / 2 + 8 + (size_t) kSdsaHeadDim / 16 + 15) & ~(size_t) 15)
+                              : 2 * (size_t) kSdsaHeadDim + 16;
 }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
@@ -390,5 +393,11 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
+
+// ---- TP kernel warm-up (preloads CUDA kernels on the current device via cudaFuncGetAttributes) ------------------------
+void warm_streams_kernels();
+void warm_ops_kernels();
+void warm_sdsa_kernels();
+void warm_peer_prefill_kernels();
 
 }  // namespace basalt::models::mistral5

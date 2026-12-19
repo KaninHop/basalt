@@ -751,6 +751,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
-
+void warm_native_quantize_q8_1_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, native_quantize_q8_1_kernel);
+    (void) cudaGetLastError();
+}
 
 }  // namespace basalt::kernels

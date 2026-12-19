@@ -125,6 +125,48 @@ __device__ void kv_store_nvfp4_stage(const float* k, const float* v, int64_t ld,
     }
 }
 
+static_assert(kv_row_bytes(KvFmt::Fp8K4V) == 416 && (kv_row_bytes(KvFmt::Fp8K4V) & 15) == 0,
+              "Fp8K4V row must be 416 bytes and 16-byte aligned");
+
+template <bool SPLIT = false>
+__device__ void kv_store_fp8k4v_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+                                      const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs,
+                                      int tp_rank = 0, int tp_mask = 0, int tp_shift = 0) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    const int32_t p = pos[r];
+    if constexpr (SPLIT) {
+        if ((p & tp_mask) != tp_rank) return;
+    }
+    const int32_t lp = SPLIT ? (p >> tp_shift) : p;
+    uint8_t* row = cache + (size_t) lp * cs;
+    // Unrotated FP8 E4M3 K (warps 0..1) BEFORE kv4_hadamard256 so all 256 threads hit its __syncthreads().
+    const int g = d >> 5, lane = d & 31;
+    if (g < 2) {
+        const float* src = k + (size_t) r * ld + g * 128;
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
+        const float s = fp8_group(x, row + g * 128, lane);
+        if (lane == 0) reinterpret_cast<float*>(row + 384)[g] = s;
+    }
+    // Hadamard-256 rotated NVFP4 V (all 256 threads).
+    __shared__ float xs[kSdsaHeadDim];
+    const float y = bk::kv4_hadamard256(v[(size_t) r * ld + d], xs, d);
+    const uint32_t sc = bk::kv4_group_scale(bk::kv4_amax16(y));
+    const uint32_t code = bk::kv4_group_code(y, bk::kv4_e4m3_value(sc));
+    const uint32_t next = __shfl_down_sync(0xffffffffu, code, 1);
+    if (!(d & 1)) row[256 + d / 2] = (uint8_t) (code | (next << 4));
+    if (!(d & 15)) row[392 + d / 16] = (uint8_t) sc;
+    if (d < 8) row[408 + d] = 0;
+}
+
+__global__ void __launch_bounds__(256) kv_store_fp8k4v_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                                              int64_t ld, const int32_t* __restrict__ pos,
+                                                              uint8_t* __restrict__ cache, int64_t cs) {
+    bk::pdl_wait();
+    kv_store_fp8k4v_stage(k, v, ld, pos, cache, cs);
+}
+
 __global__ void __launch_bounds__(256) kv_store_nvfp4_kernel(const float* k, const float* v, int64_t ld,
                                                              const int32_t* pos, uint8_t* cache, int64_t cs) {
     bk::pdl_wait();
@@ -203,6 +245,13 @@ __global__ void kv_store_rows_kernel(const float* __restrict__ k, const float* _
     kv_store_stage(k, v, ld, pos, const_cast<uint8_t*>(row_kv[blockIdx.x]), cs, fmt);
 }
 
+__global__ void __launch_bounds__(256) kv_store_fp8k4v_rows_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                                                   int64_t ld, const int32_t* __restrict__ pos,
+                                                                   const uint8_t* const* __restrict__ row_kv, int64_t cs) {
+    bk::pdl_wait();
+    kv_store_fp8k4v_stage(k, v, ld, pos, const_cast<uint8_t*>(row_kv[blockIdx.x]), cs);
+}
+
 __global__ void __launch_bounds__(256) kv_store_nvfp4_rows_kernel(const float* __restrict__ k, const float* __restrict__ v,
                                                                   int64_t ld, const int32_t* __restrict__ pos,
                                                                   const uint8_t* const* __restrict__ row_kv, int64_t cs) {
@@ -219,6 +268,14 @@ __global__ void idx_prepare_rows_kernel(const float* __restrict__ q, const float
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, const_cast<uint8_t*>(row_ik[blockIdx.x]), cs, qf, qw);
 }
 
+__global__ void __launch_bounds__(256) kv_store_fp8k4v_split_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                                                    int64_t ld, const int32_t* __restrict__ pos,
+                                                                    uint8_t* __restrict__ cache, int64_t cs,
+                                                                    int tp_rank, int tp_mask, int tp_shift) {
+    bk::pdl_wait();
+    kv_store_fp8k4v_stage<true>(k, v, ld, pos, cache, cs, tp_rank, tp_mask, tp_shift);
+}
+
 __global__ void __launch_bounds__(256) kv_store_nvfp4_split_kernel(const float* k, const float* v, int64_t ld,
                                                                    const int32_t* pos, uint8_t* cache, int64_t cs,
                                                                    int tp_rank, int tp_mask, int tp_shift) {
@@ -231,6 +288,14 @@ __global__ void kv_store_split_kernel(const float* __restrict__ k, const float* 
                                       int tp_rank, int tp_mask, int tp_shift) {
     bk::pdl_wait();
     kv_store_stage<true>(k, v, ld, pos, cache, cs, fmt, tp_rank, tp_mask, tp_shift);
+}
+
+__global__ void __launch_bounds__(256) kv_store_fp8k4v_rows_split_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                                                         int64_t ld, const int32_t* __restrict__ pos,
+                                                                         const uint8_t* const* __restrict__ row_kv, int64_t cs,
+                                                                         int tp_rank, int tp_mask, int tp_shift) {
+    bk::pdl_wait();
+    kv_store_fp8k4v_stage<true>(k, v, ld, pos, const_cast<uint8_t*>(row_kv[blockIdx.x]), cs, tp_rank, tp_mask, tp_shift);
 }
 
 __global__ void __launch_bounds__(256) kv_store_nvfp4_rows_split_kernel(const float* __restrict__ k, const float* __restrict__ v,
@@ -1221,9 +1286,14 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                 bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
                                scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
                 break;
+            case KvFmt::Fp8K4V:
+                bk::launch_pdl(attend_kernel<KvFmt::Fp8K4V>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
-        auto merge = c.fmt == KvFmt::Nvfp4 ? merge_kernel<Q8, true> : merge_kernel<Q8, false>;
+        const bool rot_v = (c.fmt == KvFmt::Nvfp4 || c.fmt == KvFmt::Fp8K4V);
+        auto merge = rot_v ? merge_kernel<Q8, true> : merge_kernel<Q8, false>;
         bk::launch_pdl(merge, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out, out_q8, r0);
     }
     check(Q8 ? "sdsa_attend_q8_1" : "sdsa_attend");
@@ -1235,6 +1305,9 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
     if (rows <= 0) return;
     if (c.fmt == KvFmt::Nvfp4)
         bk::launch_pdl(kv_store_nvfp4_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
+                       kv_stride(c));
+    else if (c.fmt == KvFmt::Fp8K4V)
+        bk::launch_pdl(kv_store_fp8k4v_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
                        kv_stride(c));
     else
         bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
@@ -1270,6 +1343,9 @@ void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* po
     if (rows <= 0) return;
     if (c.fmt == KvFmt::Nvfp4)
         bk::launch_pdl(kv_store_nvfp4_rows_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
+                       kv_stride(c));
+    else if (c.fmt == KvFmt::Fp8K4V)
+        bk::launch_pdl(kv_store_fp8k4v_rows_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
                        kv_stride(c));
     else
         bk::launch_pdl(kv_store_rows_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
@@ -1433,6 +1509,10 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
                                                                                       c.kv, cs, out, 0);
             break;
+        case KvFmt::Fp8K4V:
+            attend_rows_kernel<KvFmt::Fp8K4V><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                                        c.kv, cs, out, 0);
+            break;
     }
     check("sdsa_attend_rows");
 }
@@ -1466,6 +1546,9 @@ void kv_store_split(const float* k, const float* v, int64_t ld, const int32_t* p
     if (c.fmt == KvFmt::Nvfp4)
         bk::launch_pdl(kv_store_nvfp4_split_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
                        kv_stride(c), tp_rank, mask, shift);
+    else if (c.fmt == KvFmt::Fp8K4V)
+        bk::launch_pdl(kv_store_fp8k4v_split_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
+                       kv_stride(c), tp_rank, mask, shift);
     else
         bk::launch_pdl(kv_store_split_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
                        kv_stride(c), (int) c.fmt, tp_rank, mask, shift);
@@ -1478,6 +1561,9 @@ void kv_store_rows_split(const float* k, const float* v, int64_t ld, const int32
     const int shift = tp_shift_of(tp_size), mask = tp_size - 1;
     if (c.fmt == KvFmt::Nvfp4)
         bk::launch_pdl(kv_store_nvfp4_rows_split_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos,
+                       row_kv, kv_stride(c), tp_rank, mask, shift);
+    else if (c.fmt == KvFmt::Fp8K4V)
+        bk::launch_pdl(kv_store_fp8k4v_rows_split_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, k, v, ld, pos,
                        row_kv, kv_stride(c), tp_rank, mask, shift);
     else
         bk::launch_pdl(kv_store_rows_split_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
@@ -1663,6 +1749,10 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
                 attend_rows_split_partial_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(
                     q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
+            case KvFmt::Fp8K4V:
+                attend_rows_split_partial_kernel<KvFmt::Fp8K4V><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                break;
         }
         check("sdsa_attend_split_partial_rows");
         return;
@@ -1692,12 +1782,86 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
                 bk::launch_pdl(attend_split_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
                                sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0, tp_rank, shift);
                 break;
+            case KvFmt::Fp8K4V:
+                bk::launch_pdl(attend_split_kernel<KvFmt::Fp8K4V>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
+                               sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0, tp_rank, shift);
+                break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(merge_split_partial_kernel, mgrid, dim3(kAttnThreads), 0, st, pos, sel_cnt, heads, top_k, chunks,
                        tp_rank, shift, parts, outs, part_o, part_ml, r0);
     }
     check("sdsa_attend_split_partial");
+}
+
+void warm_sdsa_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, kv_store_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_nvfp4_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_fp8k4v_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_nvfp4_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_fp8k4v_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_nvfp4_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_fp8k4v_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_rows_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_nvfp4_rows_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, kv_store_fp8k4v_rows_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_prepare_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_prepare_rows_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_prepare_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_prepare_rows_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_scores_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_scores_decode_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_scores_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_scores_decode_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_reg8k_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_two_sweep_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<true>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<false, true>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_group_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_merge_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_merge_groups_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_cand_single_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_split_kernel<true>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_split_kernel<false, true>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_split_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_group_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_merge_cand_split_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_global_merge_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_dist_hist_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_dist_reduce_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_dist_emit_kernel);
+    (void) cudaFuncGetAttributes(&fa, attend_kernel<KvFmt::Nvfp4>);
+    (void) cudaFuncGetAttributes(&fa, attend_kernel<KvFmt::Fp8>);
+    (void) cudaFuncGetAttributes(&fa, attend_kernel<KvFmt::Int8>);
+    (void) cudaFuncGetAttributes(&fa, attend_kernel<KvFmt::Bf16>);
+    (void) cudaFuncGetAttributes(&fa, attend_kernel<KvFmt::Fp8K4V>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_kernel<KvFmt::Nvfp4>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_kernel<KvFmt::Fp8>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_kernel<KvFmt::Int8>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_kernel<KvFmt::Bf16>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_kernel<KvFmt::Fp8K4V>);
+    (void) cudaFuncGetAttributes(&fa, attend_split_kernel<KvFmt::Nvfp4>);
+    (void) cudaFuncGetAttributes(&fa, attend_split_kernel<KvFmt::Fp8>);
+    (void) cudaFuncGetAttributes(&fa, attend_split_kernel<KvFmt::Int8>);
+    (void) cudaFuncGetAttributes(&fa, attend_split_kernel<KvFmt::Bf16>);
+    (void) cudaFuncGetAttributes(&fa, attend_split_kernel<KvFmt::Fp8K4V>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_split_partial_kernel<KvFmt::Nvfp4>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_split_partial_kernel<KvFmt::Fp8>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_split_partial_kernel<KvFmt::Int8>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_split_partial_kernel<KvFmt::Bf16>);
+    (void) cudaFuncGetAttributes(&fa, attend_rows_split_partial_kernel<KvFmt::Fp8K4V>);
+    (void) cudaFuncGetAttributes(&fa, merge_kernel<false, false>);
+    (void) cudaFuncGetAttributes(&fa, merge_kernel<false, true>);
+    (void) cudaFuncGetAttributes(&fa, merge_kernel<true, false>);
+    (void) cudaFuncGetAttributes(&fa, merge_kernel<true, true>);
+    (void) cudaFuncGetAttributes(&fa, merge_split_partial_kernel);
+    (void) two_sweep_select_fits();
+    (void) cudaGetLastError();
 }
 
 }  // namespace basalt::models::mistral5

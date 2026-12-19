@@ -569,4 +569,20 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
 }
 
+void warm_bf16_gemv_kernels() {
+    cudaFuncAttributes fa{};
+#define WARM_MMVF(N) \
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_kernel<N>); \
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_multi_kernel<N, 4, 2>); \
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_multi_kernel<N, 8, 2>); \
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_multi_kernel<N, 8, 4>)
+    WARM_MMVF(32); WARM_MMVF(64); WARM_MMVF(96); WARM_MMVF(128);
+    WARM_MMVF(160); WARM_MMVF(192); WARM_MMVF(224); WARM_MMVF(256);
+#undef WARM_MMVF
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<16>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<32>);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::kernels

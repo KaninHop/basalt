@@ -190,5 +190,8 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+/// Preloads MXFP8 MMVQ / Q8_1 quantizer kernels on the current CUDA device (avoids lazy-load deadlocks under TP).
+void warm_mxfp8_mmvq_kernels();
+void warm_native_quantize_q8_1_kernels();
 
 } // namespace basalt::kernels

@@ -918,4 +918,46 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+void warm_ops_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, embed_streams_kernel);
+    (void) cudaFuncGetAttributes(&fa, replicate_kernel);
+    (void) cudaFuncGetAttributes(&fa, relu2_kernel);
+    (void) cudaFuncGetAttributes(&fa, add_kernel);
+    (void) cudaFuncGetAttributes(&fa, bf16_lo_kernel);
+    (void) cudaFuncGetAttributes(&fa, latent_combine_kernel);
+    (void) cudaFuncGetAttributes(&fa, mtp_concat_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_commit_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_prep_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_segs_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<5>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<6>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<7>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<8>);
+    (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<9>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<1>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<1>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_gram_kernel<1>);
+    (void) cudaFuncGetAttributes(&fa, gdp_gram_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_gram_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_gram_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_prompt_kernel<1>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_prompt_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_prompt_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_prompt_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_gate_norm_kernel);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::models::mistral5

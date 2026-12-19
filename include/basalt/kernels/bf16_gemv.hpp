@@ -72,5 +72,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
                               const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
                               void* stream);
+/// Preloads BF16 MMVF kernels on the current CUDA device (avoids lazy-load deadlocks under TP).
+void warm_bf16_gemv_kernels();
 
 }  // namespace basalt::kernels
