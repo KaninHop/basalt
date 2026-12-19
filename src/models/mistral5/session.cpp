@@ -435,6 +435,8 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                 sw.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes((int) tile, g.top_k, local_ctx), 256));
                 sw.cand = (uint64_t*) a(tile * tk * sizeof(uint64_t));
                 sw.cand_cnt = (int32_t*) a(tile * sizeof(int32_t));
+                sw.dist_hist = (uint16_t*) a(tile * 256 * sizeof(uint16_t));
+                sw.dist_state = (DistTopkState*) a(tile * sizeof(DistTopkState));
                 sw.sel = (int32_t*) a(tile * tk * sizeof(int32_t));
                 sw.sel_cnt = (int32_t*) a(tile * sizeof(int32_t));
                 sw.attn_scr = a(split_attn_scratch_bytes((int) tile, g.n_head, g.top_k, local_ctx));

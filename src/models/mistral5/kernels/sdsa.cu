@@ -1016,6 +1016,178 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_global_merge_kernel(
     }
 }
 
+__device__ __forceinline__ int block_excl_scan_256(int32_t* sw, int cnt, int& total) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    int inc = cnt;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += y;
+    }
+    if (lane == 31) sw[warp] = inc;
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        int wv = sw[lane];
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int y = __shfl_up_sync(0x000000ffu, wv, o);
+            if (lane >= o) wv += y;
+        }
+        sw[lane] = wv;
+    }
+    __syncthreads();
+    total = sw[7];
+    const int base = warp > 0 ? sw[warp - 1] : 0;
+    return base + (inc - cnt);
+}
+
+// Per-rank 256-bin histogram over local Split-KV candidates matching `state.prefix` (passes 0, 1, 2).
+__global__ void __launch_bounds__(256) idx_topk_dist_hist_kernel(
+    const uint64_t* __restrict__ cand, const int32_t* __restrict__ cand_cnt, const int32_t* __restrict__ pos,
+    const DistTopkState* __restrict__ state, int top_k, int pass, uint16_t* __restrict__ hist_out) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (pos[row] + 1 <= top_k) return;
+    DistTopkState st{};
+    if (pass > 0) {
+        st = state[row];
+        if (st.rem == 0xffffffffu) return;
+    }
+    __shared__ uint32_t s_hist[256];
+    s_hist[tid] = 0u;
+    __syncthreads();
+    const int32_t cnt = cand_cnt[row];
+    const uint64_t* src = cand + (size_t) row * (size_t) top_k;
+    const uint32_t bit_shift = (uint32_t) (24 - pass * 8);
+    const uint32_t mask = (pass == 0) ? 0u : (pass == 1 ? 0xff000000u : 0xffff0000u);
+    const uint32_t pref = (pass == 0) ? 0u : st.prefix;
+    for (int32_t i = tid; i < cnt; i += 256) {
+        const uint32_t key = (uint32_t) (src[i] >> 32);
+        if (pass == 0 || (key & mask) == pref) atomicAdd(&s_hist[(key >> bit_shift) & 0xffu], 1u);
+    }
+    __syncthreads();
+    hist_out[(size_t) row * 256 + (size_t) tid] = (uint16_t) s_hist[tid];
+}
+
+// On Rank 0: reads 256-bin uint16 histograms via coalesced uint4 BAR1 loads, finds threshold bucket/prefix,
+// and broadcasts exact 16-byte DistTopkState (with per-rank final bucket quota on pass 2) via uint4 BAR1 stores.
+__global__ void __launch_bounds__(256) idx_topk_dist_reduce_kernel(
+    DistTopkPtrs p, int n_ranks, const int32_t* __restrict__ pos, int top_k, int pass) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    if (pos[row] + 1 <= top_k) return;
+    DistTopkState cur{};
+    if (pass > 0) {
+        cur = p.state_out[0][row];
+        if (cur.rem == 0xffffffffu) return;
+    }
+    __shared__ __align__(16) uint16_t s_h[4][256];
+    __shared__ uint32_t s_wsum[8];
+    if (tid < 32) {
+        for (int k = 0; k < n_ranks; ++k) {
+            reinterpret_cast<uint4*>(s_h[k])[tid] =
+                reinterpret_cast<const uint4*>(p.hist[k] + (size_t) row * 256)[tid];
+        }
+    }
+    __syncthreads();
+    uint32_t c0 = 0u;
+    for (int k = 0; k < n_ranks; ++k) c0 += (uint32_t) s_h[k][tid];
+    uint32_t above = c0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t y = __shfl_down_sync(0xffffffffu, above, o);
+        if (lane + o < 32) above += y;
+    }
+    if (lane == 0) s_wsum[warp] = above;
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        uint32_t wv = s_wsum[lane];
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const uint32_t y = __shfl_down_sync(0x000000ffu, wv, o);
+            if (lane + o < 8) wv += y;
+        }
+        s_wsum[lane] = wv;
+    }
+    __syncthreads();
+    const uint32_t hi_warps = (warp < 7) ? s_wsum[warp + 1] : 0u;
+    const uint32_t at_or_above = above + hi_warps;
+    const uint32_t strict_above = at_or_above - c0;
+    const uint32_t total_all = s_wsum[0];
+    if (pass == 0 && total_all <= (uint32_t) top_k) {
+        if (tid == 0) {
+            DistTopkState out{0u, 0xffffffffu, {0, 0, 0, 0}};
+            const uint4 u = *reinterpret_cast<const uint4*>(&out);
+            for (int k = 0; k < n_ranks; ++k) reinterpret_cast<uint4*>(p.state_out[k])[row] = u;
+        }
+        return;
+    }
+    const uint32_t want = (pass == 0) ? (uint32_t) top_k : cur.rem;
+    if (at_or_above >= want && strict_above < want) {
+        const uint32_t bit_shift = (uint32_t) (24 - pass * 8);
+        DistTopkState out{};
+        out.prefix = (pass == 0 ? 0u : cur.prefix) | ((uint32_t) tid << bit_shift);
+        out.rem = want - strict_above;
+        if (pass == 2) {
+            uint32_t left = out.rem;
+            for (int k = 0; k < n_ranks; ++k) {
+                const uint32_t ck = (uint32_t) s_h[k][tid];
+                const uint32_t q = ck < left ? ck : left;
+                out.quota[k] = (uint16_t) q;
+                left -= q;
+            }
+        }
+        const uint4 u = *reinterpret_cast<const uint4*>(&out);
+        for (int k = 0; k < n_ranks; ++k) reinterpret_cast<uint4*>(p.state_out[k])[row] = u;
+    }
+}
+
+// Per-rank local filtering & ascending-order emit into sel_out / sel_cnt_out using DistTopkState.
+__global__ void __launch_bounds__(256) idx_topk_dist_emit_kernel(
+    const uint64_t* __restrict__ cand, const int32_t* __restrict__ cand_cnt, const int32_t* __restrict__ pos,
+    const DistTopkState* __restrict__ state, int top_k, int tp_rank, int tp_shift,
+    int32_t* __restrict__ sel_out, int32_t* __restrict__ sel_cnt_out) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (pos[row] + 1 <= top_k) {
+        if (tid == 0) sel_cnt_out[row] = 0;
+        return;
+    }
+    const DistTopkState st = state[row];
+    const int32_t cnt = cand_cnt[row];
+    const uint64_t* src = cand + (size_t) row * (size_t) top_k;
+    int32_t* dst = sel_out + (size_t) row * (size_t) top_k;
+    if (st.rem == 0xffffffffu) {
+        for (int32_t i = tid; i < cnt; i += 256)
+            dst[i] = (int32_t) ((uint32_t) (src[i] & 0xffffffffu) >> tp_shift);
+        if (tid == 0) sel_cnt_out[row] = cnt;
+        return;
+    }
+    const uint32_t thr24 = st.prefix >> 8;
+    const uint32_t my_q = (uint32_t) st.quota[tp_rank];
+    int eq_seen = 0, out_base = 0;
+    __shared__ int32_t s_eq[8], s_keep[8];
+    for (int32_t b0 = 0; b0 < cnt; b0 += 256) {
+        const int32_t idx = b0 + tid;
+        const bool valid = idx < cnt;
+        const uint64_t v = valid ? src[idx] : 0ull;
+        const uint32_t k24 = (uint32_t) (v >> 40);
+        const int is_eq = (valid && k24 == thr24) ? 1 : 0;
+        int eq_tot = 0;
+        const int eq_off = block_excl_scan_256(s_eq, is_eq, eq_tot);
+        const int keep = (valid && (k24 > thr24 || (is_eq && (uint32_t) (eq_seen + eq_off) < my_q))) ? 1 : 0;
+        int keep_tot = 0;
+        const int keep_off = block_excl_scan_256(s_keep, keep, keep_tot);
+        if (keep) dst[out_base + keep_off] = (int32_t) ((uint32_t) (v & 0xffffffffu) >> tp_shift);
+        eq_seen += eq_tot;
+        out_base += keep_tot;
+        __syncthreads();
+    }
+    if (tid == 0) sel_cnt_out[row] = out_base;
+}
+
 template <bool Q8>
 void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
@@ -1425,6 +1597,31 @@ void idx_topk_global_merge_split(const SplitTopkPtrs& p, int n_ranks, const int3
     bk::launch_pdl(idx_topk_global_merge_kernel, dim3(rows), dim3(kTopThreads), smem, (cudaStream_t) stream0, p, n_ranks,
                    mask, shift, pos, top_k, merged_cand);
     check("idx_topk_global_merge_split");
+}
+
+void idx_topk_dist_hist(const uint64_t* cand, const int32_t* cand_cnt, const int32_t* pos, const DistTopkState* state,
+                        int rows, int top_k, int pass, uint16_t* hist_out, void* stream) {
+    if (rows <= 0) return;
+    idx_topk_dist_hist_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(cand, cand_cnt, pos, state, top_k, pass,
+                                                                                   hist_out);
+    check("idx_topk_dist_hist");
+}
+
+void idx_topk_dist_reduce(const DistTopkPtrs& p, int n_ranks, const int32_t* pos, int rows, int top_k, int pass,
+                          void* stream0) {
+    if (rows <= 0) return;
+    idx_topk_dist_reduce_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream0>>>(p, n_ranks, pos, top_k, pass);
+    check("idx_topk_dist_reduce");
+}
+
+void idx_topk_dist_emit(const uint64_t* cand, const int32_t* cand_cnt, const int32_t* pos, const DistTopkState* state,
+                        int rows, int top_k, int tp_rank, int tp_size, int32_t* sel_out, int32_t* sel_cnt_out,
+                        void* stream) {
+    if (rows <= 0) return;
+    const int shift = tp_shift_of(tp_size);
+    idx_topk_dist_emit_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(cand, cand_cnt, pos, state, top_k, tp_rank,
+                                                                                  shift, sel_out, sel_cnt_out);
+    check("idx_topk_dist_emit");
 }
 
 size_t split_attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys_local) {

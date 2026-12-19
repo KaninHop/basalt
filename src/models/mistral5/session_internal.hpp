@@ -127,6 +127,8 @@ struct TpSdsaWork {
     void* top_scr = nullptr;
     uint64_t* cand = nullptr;        // [kLseTileRows * top_k]
     int32_t* cand_cnt = nullptr;     // [kLseTileRows]
+    uint16_t* dist_hist = nullptr;   // [kLseTileRows * 256]
+    DistTopkState* dist_state = nullptr;  // [kLseTileRows]
     int32_t* sel = nullptr;          // [kLseTileRows * top_k]
     int32_t* sel_cnt = nullptr;      // [kLseTileRows]
     void* attn_scr = nullptr;

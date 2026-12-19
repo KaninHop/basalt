@@ -310,6 +310,19 @@ struct SplitTopkPtrs {
     int32_t* sel_cnt_out[4] = {};
 };
 
+/// Distributed 3-round 256-bin radix threshold state for Split-KV prefill top-k (16 bytes, P2P-safe uint4 store).
+struct alignas(16) DistTopkState {
+    uint32_t prefix;
+    uint32_t rem;        // 0xffffffffu = take all local candidates
+    uint16_t quota[4];   // exact per-rank quota in the final 24-bit bucket
+};
+static_assert(sizeof(DistTopkState) == 16);
+
+struct DistTopkPtrs {
+    const uint16_t* hist[4] = {};
+    DistTopkState* state_out[4] = {};
+};
+
 /// Split-KV cache stores: only write positions where (pos[r] & (tp_size - 1)) == tp_rank, at local index pos[r] >> shift.
 void kv_store_split(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c,
                     int tp_rank, int tp_size, void* stream);
@@ -337,6 +350,15 @@ void idx_topk_cand_split(const float* scores, int64_t ld, const int32_t* pos, in
 /// in ascending order to each rank's sel_out[r] and sel_cnt_out[r].
 void idx_topk_global_merge_split(const SplitTopkPtrs& p, int n_ranks, const int32_t* pos, int rows, int top_k,
                                  uint64_t* merged_cand, void* stream0);
+
+/// Distributed 3-round 256-bin radix threshold selection over Split-KV candidates (12x less PCIe traffic than gathering candidates).
+void idx_topk_dist_hist(const uint64_t* cand, const int32_t* cand_cnt, const int32_t* pos, const DistTopkState* state,
+                        int rows, int top_k, int pass, uint16_t* hist_out, void* stream);
+void idx_topk_dist_reduce(const DistTopkPtrs& p, int n_ranks, const int32_t* pos, int rows, int top_k, int pass,
+                          void* stream0);
+void idx_topk_dist_emit(const uint64_t* cand, const int32_t* cand_cnt, const int32_t* pos, const DistTopkState* state,
+                        int rows, int top_k, int tp_rank, int tp_size, int32_t* sel_out, int32_t* sel_cnt_out,
+                        void* stream);
 
 /// Bytes of scratch for sdsa_attend_split_partial (uses kSplitAttnSlice = 32 rows).
 size_t split_attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys_local);

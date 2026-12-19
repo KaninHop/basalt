@@ -41,6 +41,14 @@ bool tp_dma_topk() {
     return v;
 }
 
+bool tp_dist_topk() {
+    static const bool v = []() {
+        const char* e = std::getenv("MISTRAL5_TP_DIST_TOPK");
+        return !e || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 bool tp_overlap_sh() {
     static const bool v = []() {
         const char* e = std::getenv("MISTRAL5_TP_OVERLAP_SH");
@@ -744,6 +752,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
     for (int r0 = 0; r0 < rows; r0 += tile_rows) {
         const int tlen = std::min(tile_rows, rows - r0);
         if (max_keys_all > g_.top_k) {
+            const bool dist_topk = tp_dist_topk() && tlen >= 32;
             const size_t tp_p_sc = (chunk && g_tp_prof.active) ? g_tp_prof.mark_start() : 0;
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
@@ -776,7 +785,10 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
                                             sw.cand + (size_t) (sr0 - r0) * g_.top_k, sw.cand_cnt + (sr0 - r0), sw.top_scr, st[r]);
                     }
                 }
-                if (dma_topk && r >= 1) {
+                if (dist_topk) {
+                    // Fuse pass-0 histogram before sync_peers_to_rank0 to save one barrier per tile.
+                    idx_topk_dist_hist(sw.cand, sw.cand_cnt, pos_p[r] + r0, nullptr, tlen, g_.top_k, 0, sw.dist_hist, st[r]);
+                } else if (dma_topk && r >= 1) {
                     cudaMemcpyPeerAsync(bs.tp_cand_stage0[r], m_.tp_dev(0), sw.cand, m_.tp_dev(r),
                                         (size_t) tlen * (size_t) g_.top_k * sizeof(uint64_t), st[r]);
                     cudaMemcpyPeerAsync(bs.tp_cand_cnt_stage0[r], m_.tp_dev(0), sw.cand_cnt, m_.tp_dev(r),
@@ -787,15 +799,44 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
             if (chunk && g_tp_prof.active) g_tp_prof.mark_end(kTpSdsaScoreTopk, tp_p_sc);
             cudaSetDevice(m_.device());
             const size_t tp_p_mg = (chunk && g_tp_prof.active) ? g_tp_prof.mark_start() : 0;
-            SplitTopkPtrs spt{};
-            for (int r = 0; r < N; ++r) {
-                spt.cand[r] = (dma_topk && r >= 1) ? bs.tp_cand_stage0[r] : bs.tp_sdsa[r].cand;
-                spt.cand_cnt[r] = (dma_topk && r >= 1) ? bs.tp_cand_cnt_stage0[r] : bs.tp_sdsa[r].cand_cnt;
-                spt.sel_out[r] = bs.tp_sdsa[r].sel;
-                spt.sel_cnt_out[r] = bs.tp_sdsa[r].sel_cnt;
+            if (dist_topk) {
+                DistTopkPtrs dp{};
+                for (int r = 0; r < N; ++r) {
+                    dp.hist[r] = bs.tp_sdsa[r].dist_hist;
+                    dp.state_out[r] = bs.tp_sdsa[r].dist_state;
+                }
+                idx_topk_dist_reduce(dp, N, pos_p[0] + r0, tlen, g_.top_k, 0, st[0]);
+                m_.tp_ar()->sync_rank0_to_peers(vst);
+                for (int pass = 1; pass <= 2; ++pass) {
+                    for (int r = 0; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        TpSdsaWork& sw = bs.tp_sdsa[r];
+                        idx_topk_dist_hist(sw.cand, sw.cand_cnt, pos_p[r] + r0, sw.dist_state, tlen, g_.top_k, pass,
+                                           sw.dist_hist, st[r]);
+                    }
+                    m_.tp_ar()->sync_peers_to_rank0(vst);
+                    cudaSetDevice(m_.device());
+                    idx_topk_dist_reduce(dp, N, pos_p[0] + r0, tlen, g_.top_k, pass, st[0]);
+                    m_.tp_ar()->sync_rank0_to_peers(vst);
+                }
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    TpSdsaWork& sw = bs.tp_sdsa[r];
+                    idx_topk_dist_emit(sw.cand, sw.cand_cnt, pos_p[r] + r0, sw.dist_state, tlen, g_.top_k, r, N, sw.sel,
+                                       sw.sel_cnt, st[r]);
+                }
+                cudaSetDevice(m_.device());
+            } else {
+                SplitTopkPtrs spt{};
+                for (int r = 0; r < N; ++r) {
+                    spt.cand[r] = (dma_topk && r >= 1) ? bs.tp_cand_stage0[r] : bs.tp_sdsa[r].cand;
+                    spt.cand_cnt[r] = (dma_topk && r >= 1) ? bs.tp_cand_cnt_stage0[r] : bs.tp_sdsa[r].cand_cnt;
+                    spt.sel_out[r] = bs.tp_sdsa[r].sel;
+                    spt.sel_cnt_out[r] = bs.tp_sdsa[r].sel_cnt;
+                }
+                idx_topk_global_merge_split(spt, N, pos_p[0] + r0, tlen, g_.top_k, bs.tp_merged_cand, st[0]);
+                m_.tp_ar()->sync_rank0_to_peers(vst);
             }
-            idx_topk_global_merge_split(spt, N, pos_p[0] + r0, tlen, g_.top_k, bs.tp_merged_cand, st[0]);
-            m_.tp_ar()->sync_rank0_to_peers(vst);
             if (chunk && g_tp_prof.active) g_tp_prof.mark_end(kTpSdsaMerge, tp_p_mg);
         }
 

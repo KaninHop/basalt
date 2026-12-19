@@ -354,7 +354,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
     }();
     static const bool ring_push = []() {
         const char* e = std::getenv("MISTRAL5_TP_RING_PUSH");
-        return !e || std::atoi(e) != 0;
+        return e && std::atoi(e) != 0;
     }();
 
     int prev = 0;
