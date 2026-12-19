@@ -134,63 +134,35 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
         if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
-        if (m_.tp_size() > 1) {
-            const int N = m_.tp_size(), ng = g_.gdp_layers();
-            const GdpShape& fg = g_.gdp;
-            const GdpShape tg = m_.tp_gdp_shape();
-            const size_t full_sf = (size_t) fg.heads * kGdpV * kGdpK;
-            const size_t part_sf = (size_t) tg.heads * kGdpV * kGdpK;
-            const size_t full_cc = (size_t) fg.conv_cols(), part_cc = (size_t) tg.conv_cols();
-            const size_t q0 = (size_t) fg.q_cols(), k0 = (size_t) fg.k_cols();
-            const size_t qh = q0 / N, kh = k0 / N, vh = (size_t) fg.v_cols() / N;
-            for (int r = 1; r < N; ++r) {
-                cudaSetDevice(m_.tp_dev(r));
-                cudaStreamSynchronize(m_.tp_stream(r));
-            }
-            cudaSetDevice(m_.device());
-            cudaStreamSynchronize(stream_);
-            // Pack rank 0's shards from index 0 into canonical layout (copy from end backwards or per-layer).
-            // Ranks 1..N-1 sit disjointly inside gs_[l * full_sf + r * part_sf].
-            for (int l = ng - 1; l >= 0; --l) {
-                for (int r = N - 1; r >= 1; --r) {
-                    cudaMemcpyPeerAsync(gs_ + (size_t) l * full_sf + (size_t) r * part_sf, m_.tp_dev(0),
-                                        tp_gs_[r] + (size_t) l * part_sf, m_.tp_dev(r), part_sf * 4, stream_);
-                }
-                if (l > 0)
-                    cudaMemcpyAsync(gs_ + (size_t) l * full_sf, gs_ + (size_t) l * part_sf, part_sf * 4,
-                                    cudaMemcpyDeviceToDevice, stream_);
-            }
-            const int rows_c = ng * (fg.conv - 1);
-            // Save Rank 0's compact [Q_0|K_0|V_0] rows to host first so scattering into canonical full_cc never overlaps.
-            std::vector<float> r0_gc((size_t) rows_c * part_cc);
-            std::vector<float> canon_gc((size_t) rows_c * full_cc, 0.f);
-            cudaMemcpy(r0_gc.data(), gconv_, r0_gc.size() * 4, cudaMemcpyDeviceToHost);
-            for (int row = 0; row < rows_c; ++row) {
-                const float* s0 = r0_gc.data() + (size_t) row * part_cc;
-                float* dc = canon_gc.data() + (size_t) row * full_cc;
-                std::copy_n(s0, qh, dc);
-                std::copy_n(s0 + qh, kh, dc + q0);
-                std::copy_n(s0 + qh + kh, vh, dc + q0 + k0);
-            }
-            cudaMemcpy(gconv_, canon_gc.data(), canon_gc.size() * 4, cudaMemcpyHostToDevice);
-            for (int row = 0; row < rows_c; ++row) {
-                float* dst_row = gconv_ + (size_t) row * full_cc;
-                for (int r = 1; r < N; ++r) {
-                    const float* sr = tp_gconv_[r] + (size_t) row * part_cc;
-                    cudaMemcpyPeerAsync(dst_row + (size_t) r * qh, m_.tp_dev(0), sr, m_.tp_dev(r), qh * 4, stream_);
-                    cudaMemcpyPeerAsync(dst_row + q0 + (size_t) r * kh, m_.tp_dev(0), sr + qh, m_.tp_dev(r), kh * 4, stream_);
-                    cudaMemcpyPeerAsync(dst_row + q0 + k0 + (size_t) r * vh, m_.tp_dev(0), sr + qh + kh, m_.tp_dev(r), vh * 4, stream_);
-                }
-            }
-            cudaStreamSynchronize(stream_);
-        }
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
-    st.stream = stream_;
+    if (m_.tp_size() > 1) {
+        const GdpShape tg = m_.tp_gdp_shape();
+        const size_t tp_gs_bytes = tp_gs_floats_ * 4;
+        const size_t tp_conv_bytes = (size_t) g_.gdp_layers() * (tg.conv - 1) * tg.conv_cols() * 4;
+        st.regions.push_back({gs_, tp_gs_bytes});
+        st.regions.push_back({gconv_, tp_conv_bytes});
+        if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+        st.stream = stream_;
+        st.peer_regions.push_back({tp_gs_[1], tp_gs_bytes});
+        st.peer_regions.push_back({tp_gconv_[1], tp_conv_bytes});
+        st.peer_stream = m_.tp_stream(1);
+        st.peer_device = m_.tp_dev(1);
+        for (int r = 2; r < m_.tp_size(); ++r) {
+            core::RunningState::LaterCard lc;
+            lc.regions.push_back({tp_gs_[r], tp_gs_bytes});
+            lc.regions.push_back({tp_gconv_[r], tp_conv_bytes});
+            lc.stream = m_.tp_stream(r);
+            lc.device = m_.tp_dev(r);
+            st.further.push_back(std::move(lc));
+        }
+    } else {
+        st.regions.push_back({gs_, gs_floats_ * 4});
+        st.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+        if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+        st.stream = stream_;
+    }
     return {};
 }
 
@@ -200,44 +172,6 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
-    if (m_.tp_size() > 1) {
-        const int N = m_.tp_size(), ng = g_.gdp_layers();
-        const GdpShape& fg = g_.gdp;
-        const GdpShape tg = m_.tp_gdp_shape();
-        const size_t full_sf = (size_t) fg.heads * kGdpV * kGdpK;
-        const size_t part_sf = (size_t) tg.heads * kGdpV * kGdpK;
-        const size_t full_cc = (size_t) fg.conv_cols(), part_cc = (size_t) tg.conv_cols();
-        const size_t q0 = (size_t) fg.q_cols(), k0 = (size_t) fg.k_cols();
-        const size_t qh = q0 / N, kh = k0 / N, vh = (size_t) fg.v_cols() / N;
-        for (int l = 0; l < ng; ++l) {
-            for (int r = 1; r < N; ++r)
-                cudaMemcpyPeerAsync(tp_gs_[r] + (size_t) l * part_sf, m_.tp_dev(r),
-                                    gs_ + (size_t) l * full_sf + (size_t) r * part_sf, m_.tp_dev(0), part_sf * 4, stream_);
-            if (l > 0)
-                cudaMemcpyAsync(gs_ + (size_t) l * part_sf, gs_ + (size_t) l * full_sf, part_sf * 4,
-                                cudaMemcpyDeviceToDevice, stream_);
-        }
-        const int rows_c = ng * (fg.conv - 1);
-        std::vector<float> canon_gc((size_t) rows_c * full_cc);
-        std::vector<float> r0_gc((size_t) rows_c * part_cc);
-        cudaMemcpy(canon_gc.data(), gconv_, canon_gc.size() * 4, cudaMemcpyDeviceToHost);
-        for (int row = 0; row < rows_c; ++row) {
-            const float* src_row = gconv_ + (size_t) row * full_cc;
-            for (int r = 1; r < N; ++r) {
-                float* dr = tp_gconv_[r] + (size_t) row * part_cc;
-                cudaMemcpyPeerAsync(dr, m_.tp_dev(r), src_row + (size_t) r * qh, m_.tp_dev(0), qh * 4, stream_);
-                cudaMemcpyPeerAsync(dr + qh, m_.tp_dev(r), src_row + q0 + (size_t) r * kh, m_.tp_dev(0), kh * 4, stream_);
-                cudaMemcpyPeerAsync(dr + qh + kh, m_.tp_dev(r), src_row + q0 + k0 + (size_t) r * vh, m_.tp_dev(0), vh * 4, stream_);
-            }
-            const float* sc = canon_gc.data() + (size_t) row * full_cc;
-            float* d0 = r0_gc.data() + (size_t) row * part_cc;
-            std::copy_n(sc, qh, d0);
-            std::copy_n(sc + q0, kh, d0 + qh);
-            std::copy_n(sc + q0 + k0, vh, d0 + qh + kh);
-        }
-        cudaStreamSynchronize(stream_);
-        cudaMemcpy(gconv_, r0_gc.data(), r0_gc.size() * 4, cudaMemcpyHostToDevice);
-    }
     head_rows_ = 0;
     stale_ = false;
     return {};

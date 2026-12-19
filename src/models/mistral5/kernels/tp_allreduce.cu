@@ -98,14 +98,21 @@ struct TablePtrs {
     const uint8_t* p[TpAllReduce::kMaxRanks];
 };
 
-__global__ void tp_gather_2d_push_kernel(const float4* __restrict__ src, float4* __restrict__ dst0,
-                                         int rows, int64_t shard4, int64_t full4, int64_t col_off4) {
-    const int64_t total4 = (int64_t) rows * shard4;
+struct Float4Ptrs {
+    const float4* p[TpAllReduce::kMaxRanks];
+};
+
+__global__ void tp_gather_2d_pull_kernel(Float4Ptrs srcs, float4* __restrict__ dst0,
+                                         int rows, int n_ranks, int64_t shard4) {
+    const int64_t full4 = shard4 * n_ranks;
+    const int64_t total4 = (int64_t) rows * full4;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total4) return;
-    const int64_t row = idx / shard4;
-    const int64_t col = idx - row * shard4;
-    dst0[row * full4 + col_off4 + col] = src[idx];
+    const int64_t row = idx / full4;
+    const int64_t col = idx - row * full4;
+    const int r = (int) (col / shard4);
+    const int64_t lcol = col - (int64_t) r * shard4;
+    dst0[idx] = srcs.p[r][row * shard4 + lcol];
 }
 
 __global__ void gather_table_rows_p2p_kernel(TablePtrs tab, int n_ranks, int64_t rows_per_rank, int64_t row_bytes,
@@ -481,30 +488,25 @@ void TpAllReduce::gather_rows_2d(const float* const* src, float* dst0, void* con
     if ((shard_cols & 3) != 0) throw std::runtime_error("mistral5 tp_gather_rows_2d: unaligned shard_cols " + std::to_string(shard_cols));
     int prev = 0;
     cudaGetDevice(&prev);
-    const int64_t shard4 = shard_cols >> 2;
-    const int64_t full4 = shard4 * n_ranks_;
-    const int64_t total4 = (int64_t) rows * shard4;
-    const unsigned blocks = (unsigned) ((total4 + 255) / 256);
 
-    for (int r = 0; r < n_ranks_; ++r) {
+    for (int r = 1; r < n_ranks_; ++r) {
         cudaSetDevice(dev_[r]);
-        const cudaStream_t st = (cudaStream_t) streams[r];
-        tp_gather_2d_push_kernel<<<blocks, 256, 0, st>>>(
-            reinterpret_cast<const float4*>(src[r]), reinterpret_cast<float4*>(dst0),
-            rows, shard4, full4, (int64_t) r * shard4);
-        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
-            cudaSetDevice(prev);
-            throw std::runtime_error(std::string("mistral5 tp_gather_rows_2d: ") + cudaGetErrorString(e));
-        }
-        if (r > 0) cudaEventRecord((cudaEvent_t) ev_gather_[r], st);
+        cudaEventRecord((cudaEvent_t) ev_gather_[r], (cudaStream_t) streams[r]);
     }
 
     cudaSetDevice(dev_[0]);
     const cudaStream_t s0 = (cudaStream_t) streams[0];
     for (int r = 1; r < n_ranks_; ++r) cudaStreamWaitEvent(s0, (cudaEvent_t) ev_gather_[r], 0);
+
+    Float4Ptrs srcs{};
+    for (int r = 0; r < n_ranks_; ++r) srcs.p[r] = reinterpret_cast<const float4*>(src[r]);
+    const int64_t shard4 = shard_cols >> 2;
+    const int64_t total4 = (int64_t) rows * shard4 * n_ranks_;
+    const unsigned blocks = (unsigned) ((total4 + 255) / 256);
+    tp_gather_2d_pull_kernel<<<blocks, 256, 0, s0>>>(srcs, reinterpret_cast<float4*>(dst0), rows, n_ranks_, shard4);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         cudaSetDevice(prev);
-        throw std::runtime_error(std::string("mistral5 tp_gather_rows_2d wait: ") + cudaGetErrorString(e));
+        throw std::runtime_error(std::string("mistral5 tp_gather_rows_2d: ") + cudaGetErrorString(e));
     }
     cudaSetDevice(prev);
 }
