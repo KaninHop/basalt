@@ -105,6 +105,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         backed_ = positions;
         return !lent || take_back(err);
     }
+    core::SharedKvPool& pool = m_.kv_pool();
     {
         const std::lock_guard<std::mutex> lk(pool.mu);
         const uint64_t need = pk_.growth(positions);
