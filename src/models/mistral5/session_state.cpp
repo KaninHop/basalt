@@ -26,7 +26,85 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
         return false;
     }
-    core::SharedKvPool& pool = m_.kv_pool();
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        const int64_t lpos = (positions + N - 1) / N;
+        const int64_t prev_lpos = (backed_ + N - 1) / N;
+        for (int r = 0; r < N; ++r) {
+            core::SharedKvPool& rpool = m_.tp_kv_pool(r);
+            const std::lock_guard<std::mutex> lk(rpool.mu);
+            uint64_t need = tp_sdsa_pk_[r].growth(lpos);
+            if (r == 0) need += pk_.growth(positions);
+            if (need > rpool.pool.free()) {
+                refused = true;
+                err = "the KV pool on TP rank " + std::to_string(r) + " has no room for " + std::to_string(positions) +
+                      " positions (" + std::to_string(rpool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) +
+                      " MiB needed)";
+                return false;
+            }
+        }
+        core::ExpertTier* const tier = m_.tier();
+        bool lent = false;
+        for (int attempt = 0;; ++attempt) {
+            bool all_ok = true;
+            bool pool_short = false;
+            std::string e;
+            const uint64_t prompt_room = m_.prompt_room();
+            int backed_r = 0;
+            for (; backed_r < N; ++backed_r) {
+                cudaSetDevice(m_.tp_dev(backed_r));
+                bool sp = false;
+                const uint64_t keep = (backed_r == 0) ? (tier->free_floor() + prompt_room) : (64ull << 20);
+                if (!tp_sdsa_pk_[backed_r].back(lpos, m_.tp_kv_pool(backed_r), m_.tp_stream(backed_r), sp, e, keep)) {
+                    all_ok = false;
+                    pool_short = sp;
+                    break;
+                }
+            }
+            bool main_ok = false;
+            if (all_ok) {
+                cudaSetDevice(m_.device());
+                bool sp = false;
+                main_ok = pk_.back(positions, m_.kv_pool(), stream_, sp, e, tier->free_floor() + prompt_room);
+                if (!main_ok) {
+                    all_ok = false;
+                    pool_short = sp;
+                }
+            }
+            cudaSetDevice(m_.device());
+            if (all_ok) break;
+            for (int u = 0; u < backed_r; ++u) {
+                cudaSetDevice(m_.tp_dev(u));
+                tp_sdsa_pk_[u].trim(prev_lpos, m_.tp_kv_pool(u));
+            }
+            cudaSetDevice(m_.device());
+            if (pool_short || !pk_.usable()) {
+                refused = pool_short;
+                err = "the Split-KV caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+                return false;
+            }
+            if (tier->frozen() || attempt == 3) {
+                if (lent && !take_back(err)) return false;
+                refused = true;
+                err = "the Split-KV caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+                return false;
+            }
+            if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+            if (attempt == 0) tier->shrink();
+            else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) lent = true;
+            else {
+                std::string r;
+                if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+                tier->lend_all();
+                lent = true;
+                attempt = 2;
+            }
+            tier->settle();
+            if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+        }
+        backed_ = positions;
+        return !lent || take_back(err);
+    }
     {
         const std::lock_guard<std::mutex> lk(pool.mu);
         const uint64_t need = pk_.growth(positions);
@@ -107,6 +185,16 @@ void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        const int64_t lpos = (positions + N - 1) / N;
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            cudaStreamSynchronize(m_.tp_stream(r));
+            tp_sdsa_pk_[r].trim(lpos, m_.tp_kv_pool(r));
+        }
+        cudaSetDevice(m_.device());
+    }
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
@@ -181,6 +269,45 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        const int64_t lpos = (positions + N - 1) / N;
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: TP stream failed while saving cells"};
+            }
+            core::ConversationKv k;
+            k.format = kCellFormat;
+            k.page_size = 1;
+            k.cells = lpos;
+            k.head_dim = cs_sdsa_;
+            k.k.resize_for_overwrite((size_t) lpos * (size_t) cs_sdsa_);
+            if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    return core::device_copy(p, tp_sdsa_cells_[r] + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                })) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: reading TP Split-KV cells back failed"};
+            }
+            kv.push_back(std::move(k));
+        }
+        cudaSetDevice(m_.device());
+        if (m_.mtp()) {
+            core::ConversationKv km;
+            km.format = kCellFormat;
+            km.page_size = 1;
+            km.cells = positions;
+            km.head_dim = cs_mtp_;
+            km.k.resize_for_overwrite((size_t) positions * (size_t) cs_mtp_);
+            if (!km.k.visit(0, km.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    return core::device_copy(p, mtp_cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                }))
+                return {model::Status::Error, "mistral5: reading MTP cells back failed"};
+            kv.push_back(std::move(km));
+        }
+        return {};
+    }
     core::ConversationKv k;
     k.format = kCellFormat;
     k.page_size = 1;
@@ -197,6 +324,39 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        const int64_t lpos = (positions + N - 1) / N;
+        const size_t want_n = (size_t) N + (m_.mtp() ? 1u : 0u);
+        if (kv.size() != want_n) return {model::Status::Error, "mistral5: parked Split-KV conversation count mismatch"};
+        for (int r = 0; r < N; ++r) {
+            if (kv[(size_t) r].format != kCellFormat || kv[(size_t) r].cells != lpos || kv[(size_t) r].head_dim != cs_sdsa_ ||
+                kv[(size_t) r].k.size() < (size_t) lpos * (size_t) cs_sdsa_)
+                return {model::Status::Error, "mistral5: parked Split-KV cells mismatch"};
+        }
+        if (m_.mtp() && (kv[(size_t) N].format != kCellFormat || kv[(size_t) N].cells != positions ||
+                         kv[(size_t) N].head_dim != cs_mtp_ || kv[(size_t) N].k.size() < (size_t) positions * (size_t) cs_mtp_))
+            return {model::Status::Error, "mistral5: parked MTP cells mismatch"};
+        if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess ||
+                !kv[(size_t) r].k.visit(0, (size_t) lpos * (size_t) cs_sdsa_, [&](const uint8_t* p, size_t n, size_t at) {
+                    return core::device_copy(tp_sdsa_cells_[r] + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                })) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: writing TP Split-KV cells back failed"};
+            }
+        }
+        cudaSetDevice(m_.device());
+        if (m_.mtp() &&
+            !kv[(size_t) N].k.visit(0, (size_t) positions * (size_t) cs_mtp_, [&](const uint8_t* p, size_t n, size_t at) {
+                return core::device_copy(mtp_cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            }))
+            return {model::Status::Error, "mistral5: writing MTP cells back failed"};
+        return {};
+    }
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < (size_t) positions * (size_t) cs_)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};

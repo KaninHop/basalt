@@ -1,6 +1,8 @@
 // src/models/mistral5/kernels/tp_allreduce.cu - N-rank (2..4) non-spinning P2P BF16-transport collectives
 // for Mistral 5 TP=2/4.
 #include "basalt/models/mistral5/tp_allreduce.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -182,21 +184,52 @@ bool TpAllReduce::init(const int* devs, int n_ranks, std::string& err) {
             err = "out of device memory for TP AllReduce buffers on GPU " + std::to_string(dev_[r]);
             return false;
         }
+        const size_t ag_row_f = (size_t) (4096 + 512) / (size_t) n_ranks;
+        const size_t ag_bytes = (size_t) 2 * (size_t) n_ranks * (size_t) kAgSliceRows * ag_row_f * sizeof(uint16_t);
+        const size_t lse_o_bytes = (size_t) 2 * (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * (size_t) kSdsaHeadDim * sizeof(float);
+        const size_t lse_ml_bytes = (size_t) 2 * (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * sizeof(SdsaPart);
+        if (cudaMalloc(&ag_buf_[r], ag_bytes) != cudaSuccess ||
+            cudaMalloc(&lse_o_[r], lse_o_bytes) != cudaSuccess ||
+            cudaMalloc(&lse_ml_[r], lse_ml_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            destroy();
+            err = "out of device memory for TP Split-KV buffers on GPU " + std::to_string(dev_[r]);
+            return false;
+        }
         if (cudaEventCreateWithFlags((cudaEvent_t*) &ev_lready_[r], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags((cudaEvent_t*) &ev_ldone_[r], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags((cudaEvent_t*) &ev_gather_[r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_p2r_[r], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags((cudaEvent_t*) &ev_sready_[r][0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags((cudaEvent_t*) &ev_sready_[r][1], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags((cudaEvent_t*) &ev_sdone_[r][0], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags((cudaEvent_t*) &ev_sdone_[r][1], cudaEventDisableTiming) != cudaSuccess) {
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_sdone_[r][1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_ag_ready_[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_ag_ready_[r][1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_ag_done_[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_ag_done_[r][1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_lse_ready_[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_lse_ready_[r][1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_lse_done_[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_lse_done_[r][1], cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
             cudaSetDevice(prev);
             destroy();
             err = "cannot create TP AllReduce events on GPU " + std::to_string(dev_[r]);
             return false;
         }
+        if (r == 0 && cudaEventCreateWithFlags((cudaEvent_t*) &ev_r2p_, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            destroy();
+            err = "cannot create TP r2p event on GPU 0";
+            return false;
+        }
     }
     small_step_ = 0;
+    ag_step_ = 0;
+    lse_step_ = 0;
     large_used_ = false;
     cudaSetDevice(prev);
     ready_ = true;
@@ -213,22 +246,42 @@ void TpAllReduce::destroy() {
             if (small_buf_[r]) cudaFree(small_buf_[r]);
             if (large_send_[r]) cudaFree(large_send_[r]);
             if (large_recv_[r]) cudaFree(large_recv_[r]);
+            if (ag_buf_[r]) cudaFree(ag_buf_[r]);
+            if (lse_o_[r]) cudaFree(lse_o_[r]);
+            if (lse_ml_[r]) cudaFree(lse_ml_[r]);
             if (ev_lready_[r]) cudaEventDestroy((cudaEvent_t) ev_lready_[r]);
             if (ev_ldone_[r]) cudaEventDestroy((cudaEvent_t) ev_ldone_[r]);
             if (ev_gather_[r]) cudaEventDestroy((cudaEvent_t) ev_gather_[r]);
+            if (ev_p2r_[r]) cudaEventDestroy((cudaEvent_t) ev_p2r_[r]);
+            if (r == 0 && ev_r2p_) {
+                cudaEventDestroy((cudaEvent_t) ev_r2p_);
+                ev_r2p_ = nullptr;
+            }
             for (int s = 0; s < 2; ++s) {
                 if (ev_sready_[r][s]) cudaEventDestroy((cudaEvent_t) ev_sready_[r][s]);
                 if (ev_sdone_[r][s]) cudaEventDestroy((cudaEvent_t) ev_sdone_[r][s]);
+                if (ev_ag_ready_[r][s]) cudaEventDestroy((cudaEvent_t) ev_ag_ready_[r][s]);
+                if (ev_ag_done_[r][s]) cudaEventDestroy((cudaEvent_t) ev_ag_done_[r][s]);
+                if (ev_lse_ready_[r][s]) cudaEventDestroy((cudaEvent_t) ev_lse_ready_[r][s]);
+                if (ev_lse_done_[r][s]) cudaEventDestroy((cudaEvent_t) ev_lse_done_[r][s]);
                 ev_sready_[r][s] = nullptr;
                 ev_sdone_[r][s] = nullptr;
+                ev_ag_ready_[r][s] = nullptr;
+                ev_ag_done_[r][s] = nullptr;
+                ev_lse_ready_[r][s] = nullptr;
+                ev_lse_done_[r][s] = nullptr;
             }
         }
         small_buf_[r] = nullptr;
         large_send_[r] = nullptr;
         large_recv_[r] = nullptr;
+        ag_buf_[r] = nullptr;
+        lse_o_[r] = nullptr;
+        lse_ml_[r] = nullptr;
         ev_lready_[r] = nullptr;
         ev_ldone_[r] = nullptr;
         ev_gather_[r] = nullptr;
+        ev_p2r_[r] = nullptr;
         dev_[r] = -1;
     }
     cudaSetDevice(prev);
@@ -518,6 +571,294 @@ void TpAllReduce::gather_table_rows_p2p(const uint8_t* const* rank_w, int64_t ro
     for (int r = 0; r < n_ranks_; ++r) tab.p[r] = rank_w[r];
     gather_table_rows_p2p_kernel<<<(unsigned) k, 256, 0, (cudaStream_t) stream0>>>(tab, n_ranks_, rows_per_rank, row_bytes, ids, k,
                                                                                    dst);
+}
+
+namespace {
+
+// Packs local [rows][qh] (stride ld_q) and [rows][iqh] (stride iqh) to BF16 and pushes to all peers' ag_buf slots.
+__global__ void tp_ag_push_q_iq_kernel(const float* __restrict__ q_loc, int64_t ld_q, const float* __restrict__ iq_loc,
+                                       PeerPtrs dsts, int n_peers, int rows, int64_t qh4, int64_t iqh4) {
+    const int64_t w4 = qh4 + iqh4;
+    const int64_t total4 = (int64_t) rows * w4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t row = idx / w4;
+    const int64_t col = idx - row * w4;
+    float4 v;
+    if (col < qh4) v = reinterpret_cast<const float4*>(q_loc + row * ld_q)[col];
+    else v = reinterpret_cast<const float4*>(iq_loc + row * (iqh4 << 2))[col - qh4];
+    const uint2 packed = f4_to_bf16x4(v);
+#pragma unroll
+    for (int k = 0; k < TpAllReduce::kMaxRanks - 1; ++k) {
+        if (k < n_peers) reinterpret_cast<uint2*>(dsts.p[k])[idx] = packed;
+    }
+}
+
+// Unpacks all ranks' Q and idx_q into contiguous [rows][N*qh] and [rows][N*iqh] on each rank (self read directly in FP32).
+__global__ void tp_ag_unpack_q_iq_kernel(const float* __restrict__ q_loc, int64_t ld_q, const float* __restrict__ iq_loc,
+                                         PeerPtrs srcs, int my_rank, int n_ranks, int rows, int64_t qh4, int64_t iqh4,
+                                         float* __restrict__ q_full, float* __restrict__ iq_full) {
+    const int64_t w4 = qh4 + iqh4;
+    const int64_t total4 = (int64_t) rows * (int64_t) n_ranks * w4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t row_w4 = (int64_t) n_ranks * w4;
+    const int64_t row = idx / row_w4;
+    const int64_t rem = idx - row * row_w4;
+    const int s = (int) (rem / w4);
+    const int64_t col = rem - (int64_t) s * w4;
+    float4 v;
+    if (s == my_rank) {
+        if (col < qh4) v = reinterpret_cast<const float4*>(q_loc + row * ld_q)[col];
+        else v = reinterpret_cast<const float4*>(iq_loc + row * (iqh4 << 2))[col - qh4];
+    } else {
+        v = bf16x4_to_f4(reinterpret_cast<const uint2*>(srcs.p[s])[row * w4 + col]);
+    }
+    if (col < qh4) {
+        reinterpret_cast<float4*>(q_full)[row * ((int64_t) n_ranks * qh4) + (int64_t) s * qh4 + col] = v;
+    } else {
+        reinterpret_cast<float4*>(iq_full)[row * ((int64_t) n_ranks * iqh4) + (int64_t) s * iqh4 + (col - qh4)] = v;
+    }
+}
+
+struct LseDstPtrs {
+    float* o[TpAllReduce::kMaxRanks];
+    SdsaPart* ml[TpAllReduce::kMaxRanks];
+};
+
+// Pushes each destination peer p's h_per Q-heads of part_o (FP32) and part_ml into lse_o_[p] / lse_ml_[p] slot my_rank.
+__global__ void tp_lse_push_kernel(const float* __restrict__ part_o, const SdsaPart* __restrict__ part_ml,
+                                   LseDstPtrs dsts, int my_rank, int n_ranks, int rows, int h_per) {
+    const int64_t full_h = (int64_t) n_ranks * h_per;
+    const int64_t hd4 = kSdsaHeadDim >> 2;
+    const int64_t total4 = (int64_t) rows * full_h * hd4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t d4 = idx % hd4;
+    const int64_t rh = idx / hd4;
+    const int64_t h = rh % full_h;
+    const int64_t row = rh / full_h;
+    const int dst_r = (int) (h / h_per);
+    if (dst_r == my_rank) return;
+    const int64_t hl = h - (int64_t) dst_r * h_per;
+    const int64_t dst_idx = (row * h_per + hl) * hd4 + d4;
+    reinterpret_cast<float4*>(dsts.o[dst_r])[dst_idx] = reinterpret_cast<const float4*>(part_o)[idx];
+    if (d4 == 0) dsts.ml[dst_r][row * h_per + hl] = part_ml[rh];
+}
+
+template <bool Q8, bool Rotate>
+__global__ void __launch_bounds__(256) tp_lse_merge_kernel(
+    const float* __restrict__ self_o, const SdsaPart* __restrict__ self_ml,
+    LseDstPtrs srcs, int my_rank, int n_ranks, int h_per, int64_t sender_o_stride, int64_t sender_ml_stride,
+    float* __restrict__ out_f32, ::basalt::kernels::Q81Fm* __restrict__ out_q8) {
+    const int hl = (int) blockIdx.x, row = (int) blockIdx.y, d = (int) threadIdx.x;
+    const int full_h = n_ranks * h_per;
+    const int gh = my_rank * h_per + hl;
+    __shared__ float s_w[TpAllReduce::kMaxRanks];
+    __shared__ float s_L;
+    if (d == 0) {
+        float m_arr[TpAllReduce::kMaxRanks];
+        float l_arr[TpAllReduce::kMaxRanks];
+        float M = -INFINITY;
+        for (int s = 0; s < n_ranks; ++s) {
+            const SdsaPart ml = (s == my_rank)
+                                    ? self_ml[(size_t) row * full_h + gh]
+                                    : srcs.ml[s][row * h_per + hl];
+            m_arr[s] = ml.m;
+            l_arr[s] = ml.l;
+            M = fmaxf(M, ml.m);
+        }
+        float L = 0.f;
+        for (int s = 0; s < n_ranks; ++s) {
+            const float w = (M == -INFINITY || m_arr[s] == -INFINITY) ? 0.f : (l_arr[s] * expf(m_arr[s] - M));
+            s_w[s] = w;
+            L += w;
+        }
+        s_L = L;
+    }
+    __syncthreads();
+    const float L = s_L;
+    float O = 0.f;
+    for (int s = 0; s < n_ranks; ++s) {
+        const float w = s_w[s];
+        if (w == 0.f) continue;
+        const float v = (s == my_rank)
+                            ? self_o[((size_t) row * full_h + gh) * kSdsaHeadDim + d]
+                            : srcs.o[s][((size_t) row * h_per + hl) * kSdsaHeadDim + d];
+        O += v * w;
+    }
+    float val = L > 0.f ? (O / L) : 0.f;
+    if constexpr (Rotate) {
+        __shared__ float xs[kSdsaHeadDim];
+        val = ::basalt::kernels::kv4_hadamard256(val, xs, d);
+    }
+    if constexpr (Q8) {
+        const size_t blk_idx = ((size_t) row * h_per + hl) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
+        ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);
+    } else {
+        out_f32[((size_t) row * h_per + hl) * kSdsaHeadDim + d] = val;
+    }
+    (void) sender_o_stride;
+    (void) sender_ml_stride;
+}
+
+}  // namespace
+
+void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, const float* const* iq_local,
+                                 float* const* q_full, float* const* iq_full, void* const* streams,
+                                 int rows, int64_t qh, int64_t iqh) {
+    if (rows <= 0 || n_ranks_ < 2) return;
+    if ((qh & 3) != 0 || (iqh & 3) != 0 || (ld_q & 3) != 0)
+        throw std::runtime_error("mistral5 tp_allgather_q_iq: unaligned widths");
+    int prev = 0;
+    cudaGetDevice(&prev);
+    const int N = n_ranks_;
+    const int64_t qh4 = qh >> 2, iqh4 = iqh >> 2, w4 = qh4 + iqh4;
+    const size_t ag_row_f = (size_t) (4096 + 512) / (size_t) N;
+    const size_t slot_stride = (size_t) N * (size_t) kAgSliceRows * ag_row_f;
+    const size_t sender_stride = (size_t) kAgSliceRows * ag_row_f;
+
+    for (int r0 = 0; r0 < rows; r0 += kAgSliceRows) {
+        const int n = std::min(kAgSliceRows, rows - r0);
+        const uint64_t step = ag_step_++;
+        const int slot = (int) (step & 1u);
+        const size_t slot_off = (size_t) slot * slot_stride;
+        const int64_t push4 = (int64_t) n * w4;
+        const unsigned pblocks = (unsigned) ((push4 + 255) / 256);
+        const int64_t unp4 = (int64_t) n * (int64_t) N * w4;
+        const unsigned ublocks = (unsigned) ((unp4 + 255) / 256);
+
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(dev_[r]);
+            const cudaStream_t st = (cudaStream_t) streams[r];
+            if (step >= 2) {
+                for (int p = 0; p < N; ++p)
+                    if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ag_done_[p][slot], 0);
+            }
+            PeerPtrs dsts{};
+            int k = 0;
+            for (int p = 0; p < N; ++p)
+                if (p != r) dsts.p[k++] = ag_buf_[p] + slot_off + (size_t) r * sender_stride;
+            tp_ag_push_q_iq_kernel<<<pblocks, 256, 0, st>>>(
+                q_local[r] + (size_t) r0 * ld_q, ld_q, iq_local[r] + (size_t) r0 * iqh,
+                dsts, N - 1, n, qh4, iqh4);
+            cudaEventRecord((cudaEvent_t) ev_ag_ready_[r][slot], st);
+        }
+
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(dev_[r]);
+            const cudaStream_t st = (cudaStream_t) streams[r];
+            PeerPtrs srcs{};
+            for (int s = 0; s < N; ++s) {
+                if (s != r) {
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_ag_ready_[s][slot], 0);
+                    srcs.p[s] = ag_buf_[r] + slot_off + (size_t) s * sender_stride;
+                }
+            }
+            tp_ag_unpack_q_iq_kernel<<<ublocks, 256, 0, st>>>(
+                q_local[r] + (size_t) r0 * ld_q, ld_q, iq_local[r] + (size_t) r0 * iqh,
+                srcs, r, N, n, qh4, iqh4,
+                q_full[r] + (size_t) r0 * (N * qh), iq_full[r] + (size_t) r0 * (N * iqh));
+            cudaEventRecord((cudaEvent_t) ev_ag_done_[r][slot], st);
+        }
+    }
+    cudaSetDevice(prev);
+}
+
+void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart* const* part_ml,
+                                     float* const* out_f32, void* const* out_q8, void* const* streams,
+                                     int rows, int heads, bool use_q8, bool rotate_nvfp4) {
+    if (rows <= 0 || n_ranks_ < 2) return;
+    if (rows > kLseTileRows || heads % n_ranks_ != 0)
+        throw std::runtime_error("mistral5 tp_lse_reduce_scatter: invalid rows or heads");
+    int prev = 0;
+    cudaGetDevice(&prev);
+    const int N = n_ranks_;
+    const int h_per = heads / N;
+    const uint64_t step = lse_step_++;
+    const int slot = (int) (step & 1u);
+    const size_t o_slot_stride = (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * (size_t) kSdsaHeadDim;
+    const size_t ml_slot_stride = (size_t) kLseTileRows * (size_t) kSdsaMaxHeads;
+    const size_t o_sender_stride = (size_t) kLseTileRows * (size_t) h_per * (size_t) kSdsaHeadDim;
+    const size_t ml_sender_stride = (size_t) kLseTileRows * (size_t) h_per;
+    const int64_t total4 = (int64_t) rows * heads * (kSdsaHeadDim >> 2);
+    const unsigned pblocks = (unsigned) ((total4 + 255) / 256);
+
+    for (int r = 0; r < N; ++r) {
+        cudaSetDevice(dev_[r]);
+        const cudaStream_t st = (cudaStream_t) streams[r];
+        if (step >= 2) {
+            for (int p = 0; p < N; ++p)
+                if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_lse_done_[p][slot], 0);
+        }
+        LseDstPtrs dsts{};
+        for (int p = 0; p < N; ++p) {
+            if (p != r) {
+                dsts.o[p] = lse_o_[p] + (size_t) slot * o_slot_stride + (size_t) r * o_sender_stride;
+                dsts.ml[p] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) r * ml_sender_stride;
+            }
+        }
+        tp_lse_push_kernel<<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
+        cudaEventRecord((cudaEvent_t) ev_lse_ready_[r][slot], st);
+    }
+
+    const dim3 mgrid((unsigned) h_per, (unsigned) rows);
+    for (int p = 0; p < N; ++p) {
+        cudaSetDevice(dev_[p]);
+        const cudaStream_t st = (cudaStream_t) streams[p];
+        LseDstPtrs srcs{};
+        for (int s = 0; s < N; ++s) {
+            if (s != p) {
+                cudaStreamWaitEvent(st, (cudaEvent_t) ev_lse_ready_[s][slot], 0);
+                srcs.o[s] = lse_o_[p] + (size_t) slot * o_slot_stride + (size_t) s * o_sender_stride;
+                srcs.ml[s] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) s * ml_sender_stride;
+            }
+        }
+        auto* f32 = out_f32 ? out_f32[p] : nullptr;
+        auto* q8 = out_q8 ? static_cast<::basalt::kernels::Q81Fm*>(out_q8[p]) : nullptr;
+        if (use_q8) {
+            if (rotate_nvfp4)
+                tp_lse_merge_kernel<true, true><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+            else
+                tp_lse_merge_kernel<true, false><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+        } else {
+            if (rotate_nvfp4)
+                tp_lse_merge_kernel<false, true><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+            else
+                tp_lse_merge_kernel<false, false><<<mgrid, 256, 0, st>>>(
+                    part_o[p], part_ml[p], srcs, p, N, h_per, (int64_t) o_sender_stride, (int64_t) ml_sender_stride, f32, q8);
+        }
+        cudaEventRecord((cudaEvent_t) ev_lse_done_[p][slot], st);
+    }
+    cudaSetDevice(prev);
+}
+
+void TpAllReduce::sync_peers_to_rank0(void* const* streams) {
+    int prev = 0;
+    cudaGetDevice(&prev);
+    for (int r = 1; r < n_ranks_; ++r) {
+        cudaSetDevice(dev_[r]);
+        cudaEventRecord((cudaEvent_t) ev_p2r_[r], (cudaStream_t) streams[r]);
+    }
+    cudaSetDevice(dev_[0]);
+    const cudaStream_t s0 = (cudaStream_t) streams[0];
+    for (int r = 1; r < n_ranks_; ++r) cudaStreamWaitEvent(s0, (cudaEvent_t) ev_p2r_[r], 0);
+    cudaSetDevice(prev);
+}
+
+void TpAllReduce::sync_rank0_to_peers(void* const* streams) {
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(dev_[0]);
+    cudaEventRecord((cudaEvent_t) ev_r2p_, (cudaStream_t) streams[0]);
+    for (int r = 1; r < n_ranks_; ++r) {
+        cudaSetDevice(dev_[r]);
+        cudaStreamWaitEvent((cudaStream_t) streams[r], (cudaEvent_t) ev_r2p_, 0);
+    }
+    cudaSetDevice(prev);
 }
 
 }  // namespace basalt::models::mistral5

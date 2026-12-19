@@ -135,7 +135,7 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocPortable) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -215,7 +215,7 @@ cudaError_t PromptPath::alloc_all() {
         for (int r = 1; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
             TpPrompt& tp = tp_[r];
-            bool rok = tp_work_alloc(tp.w, g, N, rows_, true, tp.bufs);
+            bool rok = tp_work_alloc(tp.w, g, N, rows_, true, tp.bufs, m_.tp_sdsa_sharded());
             auto ta = [&](size_t b) { return core::device_take(tp.bufs, b, rok); };
             tp.xq = ta(mx::act_bytes(R, tp_wide_in));
             tp.xq_h = ta(mx::act_bytes(R, tp_wide_h));
@@ -815,7 +815,9 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
             continue;
         }
         int fit = 0;
-        const uint64_t tp_headroom = (m_.tp_size() > 1 && c + 1 < (size_t) m_.tp_size()) ? (288ull << 20) : 0;
+        const uint64_t tp_headroom = (m_.tp_size() > 1 && c + 1 < (size_t) m_.tp_size())
+                                         ? (m_.tp_sdsa_sharded() ? (352ull << 20) : (288ull << 20))
+                                         : 0;
         for (const int cand : {4096, 2048, 1024, 512}) {
             if (m_.tp_size() > 1 && cand > kTpMaxChunk) continue;
             if (peer_ep_card_bytes(g, cand) + (128ull << 20) + tp_headroom <= free_b) {
@@ -1000,7 +1002,9 @@ bool PromptPath::experts_ep_finish(int rows, const float* norm, float eps, float
 TpWork& PromptPath::tp_work(int r) { return tp_[r].w; }
 
 void PromptPath::tp_stage_tokens(int r, int rows, cudaStream_t st) {
-    cudaMemcpyAsync(tp_[r].w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    TpWork& tw = tp_[r].w;
+    cudaMemcpyAsync(tw.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(tw.io + tw.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
 }
 
 void PromptPath::tp_plan_rows(int r, int rows, cudaStream_t st) {

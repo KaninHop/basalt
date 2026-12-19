@@ -97,18 +97,43 @@ struct Drafts {
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 class Session;
 
-/// Lightweight per-rank dense scratch for TP=2/4 peers (ranks 1..N-1 hold NO SDSA, NO MoE, NO router scratch).
+/// Lightweight per-rank dense + Split-KV SDSA scratch for TP=2/4 peers (ranks 1..N-1 hold NO MoE, NO router scratch).
 struct TpWork {
     int R = 0;
     float *streams = nullptr;              // [R][kStreams][E]
     float *xa = nullptr, *xf = nullptr;    // [R][E]
     float *upd = nullptr, *hn = nullptr;   // [R][E]
-    float *proj = nullptr;                 // [R][tp_gdp.conv_cols() + tp_gdp.out_cols()]
+    float *proj = nullptr;                 // [R][max(tp_gdp.conv+out, qh+2*hd)]
     float *conv = nullptr, *ab = nullptr;  // [R][tp_gdp.conv_cols()], [R][tp_gdp.heads*(1+n+rec_n)]
     float *go = nullptr, *gn = nullptr;    // [R][tp_gdp.out_cols()]
     float *ffh = nullptr;                  // [R][max(n_ff/N, sf/N)]
+    // Phase 2 Split-KV SDSA scratch (allocated when tp_sdsa_sharded_).
+    float *q_full = nullptr;               // [R][n_head * head_dim] (aliases conv when wide enough)
+    float *kw = nullptr;                   // [R][kw_rows]
+    float *iq = nullptr;                   // [R][idx_heads * idx_dim] (local shard written at r * iqh, gathered in-place? No: separate!)
+    float *iq_full = nullptr;              // [R][idx_heads * idx_dim]
+    float *qf = nullptr;                   // [R][idx_heads * idx_dim]
+    float *qw = nullptr;                   // [R][idx_heads]
+    float *att = nullptr;                  // [R][n_head * head_dim / N] (prompt chunks only; decode writes Q8_1 to xq)
     void* xq = nullptr;                    // q8_1 rows of widest dense TP input
     int32_t* io = nullptr;                 // [2 * R] tokens/positions
+    std::vector<void*> bufs;
+};
+
+/// Per-rank Split-KV attention & top-k scratch (allocated with cudaMalloc on ALL ranks 0..tp_size-1 for P2P safety).
+struct TpSdsaWork {
+    float* scores = nullptr;
+    int64_t score_cap = 0;
+    void* top_scr = nullptr;
+    uint64_t* cand = nullptr;        // [kLseTileRows * top_k]
+    int32_t* cand_cnt = nullptr;     // [kLseTileRows]
+    int32_t* sel = nullptr;          // [kLseTileRows * top_k]
+    int32_t* sel_cnt = nullptr;      // [kLseTileRows]
+    void* attn_scr = nullptr;
+    float* part_o = nullptr;         // [kLseTileRows * n_head * head_dim]
+    SdsaPart* part_ml = nullptr;     // [kLseTileRows * n_head]
+    const uint8_t** row_kv = nullptr; // [sdsa_layers * kBatchCap]
+    const uint8_t** row_ik = nullptr; // [sdsa_layers * kBatchCap]
     std::vector<void*> bufs;
 };
 
@@ -127,6 +152,11 @@ struct BatchScratch {
     GdpSeg* tp_gseg[TpAllReduce::kMaxRanks] = {};
     GdpSeg* tp_gseg_h[TpAllReduce::kMaxRanks] = {};
     float* tp_logits[TpAllReduce::kMaxRanks] = {};   // [max(kRows, batch_rows)][V/N] for vocab-parallel LM head
+    // Phase 2 Split-KV scratch (allocated on ALL ranks 0..tp_size-1 when tp_sdsa_sharded).
+    bool tp_sdsa_sharded = false;
+    TpSdsaWork tp_sdsa[TpAllReduce::kMaxRanks];
+    uint64_t* tp_merged_cand = nullptr;              // [kLseTileRows * tp_size * top_k] on rank 0
+    const uint8_t** tp_row_kv_h[TpAllReduce::kMaxRanks] = {};   // portable pinned [kStage][2][sdsa_layers * kBatchCap]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
     /// probabilities [kMaxDrafts][slots][kLogprobStride].
@@ -163,8 +193,9 @@ struct BatchScratch {
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
-                int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false);
-bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs);
+                int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false, bool tp_sdsa_sharded = false);
+bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs,
+                   bool tp_sdsa_sharded = false);
 void tp_work_free(TpWork& tw);
 
 class Session final : public model::BatchSession {
@@ -203,7 +234,12 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override {
+        return m_.tp_sdsa_sharded()
+                   ? ((size_t) m_.tp_size() * (size_t) ((positions + m_.tp_size() - 1) / m_.tp_size()) * (size_t) cs_sdsa_ +
+                      (m_.mtp() ? (size_t) positions * (size_t) cs_mtp_ : 0u))
+                   : (size_t) positions * (size_t) cs_;
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
@@ -282,6 +318,7 @@ private:
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1);
+    void sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
@@ -327,6 +364,12 @@ private:
     uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
+    // Phase 2 Split-KV per-rank caches (allocated when m_.tp_sdsa_sharded()).
+    core::PooledKv tp_sdsa_pk_[TpAllReduce::kMaxRanks];
+    uint8_t* tp_sdsa_cells_[TpAllReduce::kMaxRanks] = {};
+    int64_t cs_sdsa_ = 0, cs_mtp_ = 0;
+    uint8_t* mtp_cells_ = nullptr;
+    std::vector<SdsaCache> tp_caches_[TpAllReduce::kMaxRanks];
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;

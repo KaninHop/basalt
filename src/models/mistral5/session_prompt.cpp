@@ -59,6 +59,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     m_.tp_ar()->broadcast(w.hn, dsts, vst, (int64_t) n * E);
                     for (int r = 1; r < N; ++r) {
                         cudaSetDevice(m_.tp_dev(r));
+                        if (m_.tp_sdsa_sharded()) prompt_->tp_stage_tokens(r, n, m_.tp_stream(r));
                         replicate_streams(dsts[r], n, E, prompt_->tp_work(r).streams, m_.tp_stream(r));
                     }
                     cudaSetDevice(m_.device());
@@ -82,6 +83,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                             vst[r] = m_.tp_stream(r);
                         }
                         m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) n * kStreams * E);
+                        if (m_.tp_sdsa_sharded()) {
+                            for (int r = 1; r < N; ++r) {
+                                cudaSetDevice(m_.tp_dev(r));
+                                prompt_->tp_stage_tokens(r, n, m_.tp_stream(r));
+                            }
+                            cudaSetDevice(m_.device());
+                        }
                     }
                 }
             }

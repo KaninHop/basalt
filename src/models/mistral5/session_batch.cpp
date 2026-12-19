@@ -112,6 +112,24 @@ void Session::stage_row_kv(int slot, bool mtp) {
             cudaSetDevice(m_.tp_dev(r));
             cudaMemcpyAsync(b.tp_gseg[r], tgs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, m_.tp_stream(r));
         }
+        if (m_.tp_sdsa_sharded()) {
+            const int Ls = g_.sdsa_layers();
+            for (int tr = 0; tr < m_.tp_size(); ++tr) {
+                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kBatchCap;
+                const uint8_t** thi = th + (size_t) Ls * kBatchCap;
+                for (const Seg& sg : segs_)
+                    for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
+                        for (int l = 0; l < Ls; ++l) {
+                            th[(size_t) l * kBatchCap + row] = sg.s->tp_caches_[tr][(size_t) l].kv;
+                            thi[(size_t) l * kBatchCap + row] = sg.s->tp_caches_[tr][(size_t) l].idx;
+                        }
+                cudaSetDevice(m_.tp_dev(tr));
+                const cudaStream_t st = m_.tp_stream(tr);
+                const size_t bytes = (size_t) Ls * kBatchCap * sizeof(void*);
+                cudaMemcpyAsync(b.tp_sdsa[tr].row_kv, th, bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(b.tp_sdsa[tr].row_ik, thi, bytes, cudaMemcpyHostToDevice, st);
+            }
+        }
         cudaSetDevice(m_.device());
     }
 }
@@ -134,6 +152,8 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                     TpWork& tw = b.tp_batch[r];
                     const cudaStream_t st = m_.tp_stream(r);
                     cudaMemcpyAsync(tw.io, io_src, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+                    if (m_.tp_sdsa_sharded())
+                        cudaMemcpyAsync(tw.io + tw.R, io_src + b.w.R, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
                     embed_streams(m_.embedding(), tw.io, v.w.rows, E, tw.streams, st);
                 }
                 cudaSetDevice(m_.device());
@@ -145,6 +165,14 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                     vst[r] = m_.tp_stream(r);
                 }
                 m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) v.w.rows * kStreams * E);
+                if (m_.tp_sdsa_sharded()) {
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        TpWork& tw = b.tp_batch[r];
+                        cudaMemcpyAsync(tw.io + tw.R, io_src + b.w.R, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                    }
+                    cudaSetDevice(m_.device());
+                }
             }
             body_tp(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
         } else {

@@ -150,11 +150,14 @@ public:
     /// borrows instead.
     uint64_t prompt_room() const;
 
-    // Phase 1 Tensor Parallelism (MISTRAL5_TP=2|4): shards 32 GDP, 4 Dense MLP, 28 Shared Experts, and LM Head across
-    // `tp_size_` SM120 P2P GPUs while keeping 8 SDSA layers + MTP block on rank 0.
+    // Phase 1/2 Tensor Parallelism (MISTRAL5_TP=2|4): shards 32 GDP, 4 Dense MLP, 28 Shared Experts, Vocab-Parallel LM Head,
+    // and (Phase 2, unless MISTRAL5_TP_SPLIT_KV=0) 8 SDSA layers with Split-KV (pos % N == r); MTP block stays on rank 0.
     int tp_size() const { return tp_size_; }
     int tp_dev(int r) const { return tp_dev_[r]; }
     bool tp_head_sharded() const { return tp_head_sharded_; }
+    bool tp_sdsa_sharded() const { return tp_sdsa_sharded_; }
+    int64_t tp_local_ctx() const { return tp_sdsa_sharded_ ? (ctx_ + tp_size_ - 1) / tp_size_ : ctx_; }
+    core::SharedKvPool& tp_kv_pool(int r) const { return r == 0 ? kv_pool_ : tp_kv_pool_[r]; }
     const std::vector<BlockWeights>& tp_blocks(int r) const { return r == 0 ? blocks_ : tp_blocks_[r]; }
     const Mx8& tp_head(int r) const { return r == 0 ? head_ : tp_head_[r]; }
     const float* tp_readout(int r) const { return r == 0 ? readout_ : tp_readout_[r]; }
@@ -189,6 +192,8 @@ private:
     bool ports_on(int rank, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool gdp_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
                   std::vector<ColShard>& shards, std::string& err);
+    bool sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
+                   std::vector<ColShard>& shards, std::string& err);
     bool moe_tp_n(const std::string& b, int layer, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
                   std::vector<ColShard>& shards, std::string& err);
     bool draft_vocab(std::string& err);
@@ -236,6 +241,8 @@ private:
     int tp_size_ = 1;
     int tp_dev_[TpAllReduce::kMaxRanks] = {0, -1, -1, -1};
     bool tp_head_sharded_ = false;
+    bool tp_sdsa_sharded_ = false;
+    mutable core::SharedKvPool tp_kv_pool_[TpAllReduce::kMaxRanks];
     std::vector<void*> tp_dev_bufs_[TpAllReduce::kMaxRanks];
     std::vector<BlockWeights> tp_blocks_[TpAllReduce::kMaxRanks];
     Mx8 tp_head_[TpAllReduce::kMaxRanks];
@@ -251,6 +258,8 @@ std::string& draft_vocab_file();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+uint64_t sdsa_cell_bytes(const Geometry& g, KvFmt kv);
+uint64_t mtp_cell_bytes(const Geometry& g, KvFmt kv);
 uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);

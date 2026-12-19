@@ -295,6 +295,59 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
 
+// ---- Phase 2 Split-KV + SDSA TP (positions sharded across tp_size ranks: pos % tp_size == tp_rank) --------------------
+
+/// Partial online-softmax state (max logit, exp sum) produced by a Split-KV rank for one (row, head).
+struct SdsaPart {
+    float m, l;
+};
+
+/// Pointers across up to 4 TP ranks for Rank 0's global top-k merge and scatter.
+struct SplitTopkPtrs {
+    const uint64_t* cand[4] = {};
+    const int32_t* cand_cnt[4] = {};
+    int32_t* sel_out[4] = {};
+    int32_t* sel_cnt_out[4] = {};
+};
+
+/// Split-KV cache stores: only write positions where (pos[r] & (tp_size - 1)) == tp_rank, at local index pos[r] >> shift.
+void kv_store_split(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c,
+                    int tp_rank, int tp_size, void* stream);
+void kv_store_rows_split(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows,
+                         const uint8_t* const* row_kv, const SdsaCache& c, int tp_rank, int tp_size, void* stream);
+void idx_prepare_split(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                       const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
+                       int tp_rank, int tp_size, void* stream);
+void idx_prepare_rows_split(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                            float eps, const int32_t* pos, int rows, int heads, float head_scale,
+                            const uint8_t* const* row_ik, const SdsaCache& c, float* qf, float* qw, int tp_rank, int tp_size,
+                            void* stream);
+
+/// Split-KV indexer scoring over this rank's local keys 0..local_n(pos[r])-1 (only for rows with global pos[r] + 1 > top_k).
+void idx_scores_split(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                      const SdsaCache& c, int64_t max_keys, int tp_rank, int tp_size, float* scores, int64_t ld,
+                      void* stream);
+
+/// Selects up to top_k local candidates per row, encoding global position (lp << shift) | tp_rank in the low 32 bits and
+/// order_key(score) in the high 32 bits. Writes cand_cnt[r] (0 when global pos[r] + 1 <= top_k).
+void idx_topk_cand_split(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                         int tp_rank, int tp_size, uint64_t* cand, int32_t* cand_cnt, void* scratch, void* stream);
+
+/// On rank 0: merges candidates from all `n_ranks` into exact global top_k, and scatters local indices (gpos >> shift)
+/// in ascending order to each rank's sel_out[r] and sel_cnt_out[r].
+void idx_topk_global_merge_split(const SplitTopkPtrs& p, int n_ranks, const int32_t* pos, int rows, int top_k,
+                                 uint64_t* merged_cand, void* stream0);
+
+/// Bytes of scratch for sdsa_attend_split_partial (uses kSplitAttnSlice = 32 rows).
+size_t split_attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys_local);
+
+/// Split-KV partial attention over this rank's assigned local keys (sel[r][0..sel_cnt[r]-1] when global pos[r]+1 > top_k,
+/// else 0..local_n(pos[r])-1). Outputs normalized unrotated part_o [rows][heads][256] and part_ml [rows][heads] ({-INF,0} if nk==0).
+void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, const int32_t* sel_cnt,
+                               int rows, int heads, int top_k, float scale, const SdsaCache& c, int64_t max_keys,
+                               int tp_rank, int tp_size, void* scratch, float* part_o, SdsaPart* part_ml, void* stream,
+                               const uint8_t* const* row_kv = nullptr);
+
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).

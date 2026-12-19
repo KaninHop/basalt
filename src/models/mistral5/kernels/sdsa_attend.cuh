@@ -20,6 +20,7 @@ constexpr int kAttnThreads = 256;
 constexpr int kAttnKeys = 32;
 constexpr int kAttnChunk = 64;
 constexpr int kAttnSlice = 128;           // rows a scratch holds
+constexpr int kSplitAttnSlice = 32;       // rows a Split-KV partial scratch holds (~17 MiB)
 constexpr int kKvLd = kSdsaHeadDim + 8;   // bf16 a staged row: 528 B, so ldmatrix's 8 rows hit 32 banks
 constexpr int kPLd = kAttnKeys + 8;
 constexpr int kMaxCachedChunks = 64;
@@ -201,16 +202,22 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
-template <KvFmt F, bool WHOLE_ROW>
+__device__ __forceinline__ int32_t split_local_n(int32_t global_n, int tp_rank, int tp_shift) {
+    return global_n > tp_rank ? (((global_n - 1 - tp_rank) >> tp_shift) + 1) : 0;
+}
+
+template <KvFmt F, bool WHOLE_ROW, bool SPLIT = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+                                   float* __restrict__ outs, float* __restrict__ out, int r0,
+                                   const int32_t* __restrict__ sel_cnt = nullptr, int tp_rank = 0, int tp_shift = 0) {
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
-    const int32_t nk = n > top_k ? top_k : n;
+    const bool use_sel = n > top_k;
+    const int32_t nk = SPLIT ? (use_sel ? sel_cnt[r] : split_local_n(n, tp_rank, tp_shift)) : (use_sel ? top_k : n);
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
@@ -221,7 +228,6 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     const int grp = warp >> 2, wq = warp & 3;
     const int kk0 = tid >> 4, kk1 = kk0 + 16;
     const int e_off = (tid & 15) * 16;
-    const bool use_sel = n > top_k;
     const int32_t* sel_r = sel + (size_t) r * top_k;
 
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
@@ -456,6 +462,55 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     } else {
         out[((size_t) r * heads + h) * kSdsaHeadDim + d] = val;
     }
+}
+
+// Split-KV partial merge: writes normalized unrotated O/L into part_o and {M, L} into part_ml (or {0}, {-INF, 0} when nk == 0).
+__device__ void merge_split_partial_stage(const int32_t* __restrict__ pos, const int32_t* __restrict__ sel_cnt,
+                                          int heads, int top_k, int chunks, int tp_rank, int tp_shift,
+                                          const Part* __restrict__ parts, const float* __restrict__ outs,
+                                          float* __restrict__ part_o, SdsaPart* __restrict__ part_ml, int r0) {
+    const int h = (int) blockIdx.x, rs = (int) blockIdx.y, r = r0 + rs;
+    const int d = (int) threadIdx.x;
+    const int32_t n = pos[r] + 1;
+    const int32_t nk = n > top_k ? sel_cnt[r] : split_local_n(n, tp_rank, tp_shift);
+    const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
+    const size_t oi = ((size_t) r * heads + h) * kSdsaHeadDim + d;
+    if (nc == 0) {
+        part_o[oi] = 0.f;
+        if (d == 0) part_ml[(size_t) r * heads + h] = {-INFINITY, 0.f};
+        return;
+    }
+    __shared__ float s_a[kMaxCachedChunks];
+    __shared__ float s_M, s_L;
+    if (d == 0) {
+        float M = -INFINITY;
+        for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
+        float L = 0.f;
+        for (int c = 0; c < nc; ++c) {
+            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            const float a = M == -INFINITY ? 0.f : expf(parts[pi].m - M);
+            if (c < kMaxCachedChunks) s_a[c] = a;
+            L += parts[pi].l * a;
+        }
+        s_M = M;
+        s_L = L;
+        part_ml[(size_t) r * heads + h] = {M, L};
+    }
+    __syncthreads();
+    const float M = s_M, L = s_L;
+    float O = 0.f;
+    if (nc <= kMaxCachedChunks) {
+        for (int c = 0; c < nc; ++c) {
+            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            O += outs[pi * kSdsaHeadDim + d] * s_a[c];
+        }
+    } else {
+        for (int c = 0; c < nc; ++c) {
+            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            O += outs[pi * kSdsaHeadDim + d] * (M == -INFINITY ? 0.f : expf(parts[pi].m - M));
+        }
+    }
+    part_o[oi] = L > 0.f ? (O / L) : 0.f;
 }
 
 }  // namespace

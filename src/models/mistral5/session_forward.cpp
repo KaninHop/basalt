@@ -70,6 +70,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 m_.tp_ar()->broadcast(embeds, dsts, vst, (int64_t) rows * E);
                 for (int r = 1; r < N; ++r) {
                     cudaSetDevice(m_.tp_dev(r));
+                    if (m_.tp_sdsa_sharded()) {
+                        TpWork& tw = m_.batch().tp_solo[r];
+                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                    }
                     replicate_streams(dsts[r], rows, E, m_.batch().tp_solo[r].streams, m_.tp_stream(r));
                 }
                 cudaSetDevice(m_.device());
@@ -80,6 +84,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     TpWork& tw = m_.batch().tp_solo[r];
                     const cudaStream_t st = m_.tp_stream(r);
                     cudaMemcpyAsync(tw.io, io_src, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                    if (m_.tp_sdsa_sharded())
+                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
                     embed_streams(m_.embedding(), tw.io, rows, E, tw.streams, st);
                 }
                 cudaSetDevice(m_.device());
@@ -92,6 +98,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     vst[r] = m_.tp_stream(r);
                 }
                 m_.tp_ar()->broadcast(w_.streams, dsts, vst, (int64_t) rows * kStreams * E);
+                if (m_.tp_sdsa_sharded()) {
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        TpWork& tw = m_.batch().tp_solo[r];
+                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                    }
+                    cudaSetDevice(m_.device());
+                }
             }
             body_tp(w_, rows, head, keys, true);
         } else if (embeds) {
@@ -487,6 +501,191 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
+void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch) {
+    const int N = m_.tp_size();
+    const int E = g_.n_embd;
+    const int H = g_.idx_heads;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim;
+    const int64_t qh = qd / N;
+    const int64_t iq_full_w = (int64_t) H * g_.idx_dim;
+    const int64_t iqh = iq_full_w / N;
+    const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) H));
+    const float attn_scale = 1.0f / std::sqrt((float) g_.head_dim);
+    const size_t q8_row_bytes_h = (size_t) (g_.n_head / N) * (size_t) (g_.head_dim / 32) * 36;
+    const bool rotate_nvfp4 = m_.kv_fmt() == KvFmt::Nvfp4;
+
+    BatchScratch& bs = m_.batch();
+    TpWork* tw[TpAllReduce::kMaxRanks] = {};
+    cudaStream_t st[TpAllReduce::kMaxRanks] = {};
+    void* vst[TpAllReduce::kMaxRanks] = {};
+    const float* q_loc_p[TpAllReduce::kMaxRanks] = {};
+    const float* iq_loc_p[TpAllReduce::kMaxRanks] = {};
+    float* q_full_p[TpAllReduce::kMaxRanks] = {};
+    float* iq_full_p[TpAllReduce::kMaxRanks] = {};
+    float* upd_p[TpAllReduce::kMaxRanks] = {};
+    const float* upd_cp[TpAllReduce::kMaxRanks] = {};
+    int32_t* pos_p[TpAllReduce::kMaxRanks] = {};
+    int64_t ld_q = 0;
+
+    for (int r = 0; r < N; ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        tw[r] = (r == 0) ? nullptr : (chunk ? &prompt_->tp_work(r) : batch ? &bs.tp_batch[r] : &bs.tp_solo[r]);
+        st[r] = m_.tp_stream(r);
+        vst[r] = st[r];
+        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        ld_q = sr.qkv.rows;
+        const int64_t kwr = sr.idx_kw.rows;
+        const float* xa = (r == 0) ? w.xa : tw[r]->xa;
+        float* proj = (r == 0) ? w.proj : tw[r]->proj;
+        float* kw = (r == 0) ? w.kw : tw[r]->kw;
+        float* xln = (r == 0) ? w.xln : tw[r]->upd;
+        float* iq = (r == 0) ? w.iq : tw[r]->iq;
+        upd_p[r] = (r == 0) ? w.upd : tw[r]->upd;
+        upd_cp[r] = upd_p[r];
+        pos_p[r] = (r == 0) ? (w.io + w.R) : (tw[r]->io + tw[r]->R);
+        q_loc_p[r] = proj;
+        iq_loc_p[r] = iq;
+        q_full_p[r] = (r == 0) ? (chunk ? (w.conv + (size_t) rows * qd) : w.conv) : tw[r]->q_full;
+        iq_full_p[r] = (r == 0) ? (chunk ? (w.conv + (size_t) rows * (2 * qd)) : (w.conv + (size_t) rows * qd)) : tw[r]->iq_full;
+
+        if (r == 0) {
+            mx8(w, sr.qkv, xa, rows, proj, chunk);
+            bf16(sr.idx_kw.w, kwr, E, xa, rows, kw, kwr);
+            bk::layernorm_rows(xa, sr.q_norm, sr.q_norm_b, rows, E, g_.idx_eps, xln, st[0]);
+            mx8(w, sr.idx_q, xln, rows, iq);
+        } else if (chunk) {
+            prompt_->tp_mx8(r, sr.qkv, xa, rows, proj, st[r]);
+            prompt_->tp_bf16(r, sr.idx_kw.w, kwr, E, xa, rows, kw, kwr, st[r]);
+            bk::layernorm_rows(xa, sr.q_norm, sr.q_norm_b, rows, E, g_.idx_eps, xln, st[r]);
+            prompt_->tp_mx8(r, sr.idx_q, xln, rows, iq, st[r]);
+        } else {
+            bk::native_mxfp8_mmvq(sr.qkv.w, tw[r]->xq, proj, (int) sr.qkv.K, (int) sr.qkv.rows, rows, st[r]);
+            bk::bf16_gemv_fp32_mmvf_multi(xa, E, sr.idx_kw.w, kw, kwr, E, kwr, rows, st[r]);
+            bk::layernorm_rows(xa, sr.q_norm, sr.q_norm_b, rows, E, g_.idx_eps, xln, st[r]);
+            bk::native_quantize_q8_1(xln, tw[r]->xq, E, rows, st[r]);
+            bk::native_mxfp8_mmvq(sr.idx_q.w, tw[r]->xq, iq, (int) sr.idx_q.K, (int) sr.idx_q.rows, rows, st[r]);
+        }
+    }
+
+    // AllGather Q (4096) and idx_q (512) across all ranks in BF16.
+    m_.tp_ar()->allgather_q_iq(q_loc_p, ld_q, iq_loc_p, q_full_p, iq_full_p, vst, rows, qh, iqh);
+
+    // Split-KV store (only pos % N == r written to rank r) + idx_prepare on all ranks.
+    for (int r = 0; r < N; ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        const int64_t kwr = sr.idx_kw.rows;
+        float* proj = (r == 0) ? w.proj : tw[r]->proj;
+        float* kw = (r == 0) ? w.kw : tw[r]->kw;
+        float* qf = (r == 0) ? w.qf : tw[r]->qf;
+        float* qw = (r == 0) ? w.qw : tw[r]->qw;
+        const SdsaCache& sc = batch ? segs_[0].s->tp_caches_[r][(size_t) sdsa_state] : tp_caches_[r][(size_t) sdsa_state];
+        if (batch) {
+            const size_t li = (size_t) sdsa_state * kBatchCap;
+            kv_store_rows_split(proj + qh, proj + qh + g_.head_dim, ld_q, pos_p[r], rows, bs.tp_sdsa[r].row_kv + li, sc, r, N, st[r]);
+            idx_prepare_rows_split(iq_full_p[r], kw, kwr, sr.k_norm, sr.k_norm_b, g_.idx_eps, pos_p[r], rows, H, head_scale,
+                                   bs.tp_sdsa[r].row_ik + li, sc, qf, qw, r, N, st[r]);
+        } else {
+            kv_store_split(proj + qh, proj + qh + g_.head_dim, ld_q, pos_p[r], rows, sc, r, N, st[r]);
+            idx_prepare_split(iq_full_p[r], kw, kwr, sr.k_norm, sr.k_norm_b, g_.idx_eps, pos_p[r], rows, H, head_scale, sc,
+                              qf, qw, r, N, st[r]);
+        }
+    }
+
+    if (chunk && scan_fork_ >= 0) {
+        cudaSetDevice(m_.device());
+        experts_beside(w, rows);
+    }
+
+    int64_t max_keys_all = keys;
+    if (batch) {
+        max_keys_all = 1;
+        for (const Seg& sg : segs_) max_keys_all = std::max(max_keys_all, sg.keys);
+    }
+    const int64_t max_local_all = std::max<int64_t>(1, (max_keys_all + N - 1) / N);
+    const int tile_rows = (int) std::max<int64_t>(
+        1, std::min<int64_t>(TpAllReduce::kLseTileRows, bs.tp_sdsa[0].score_cap / max_local_all));
+
+    for (int r0 = 0; r0 < rows; r0 += tile_rows) {
+        const int tlen = std::min(tile_rows, rows - r0);
+        if (max_keys_all > g_.top_k) {
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                TpSdsaWork& sw = bs.tp_sdsa[r];
+                float* qf = (r == 0) ? w.qf : tw[r]->qf;
+                float* qw = (r == 0) ? w.qw : tw[r]->qw;
+                if (batch) {
+                    for (const Seg& sg : segs_) {
+                        if (sg.row0 >= r0 + tlen || sg.row0 + sg.rows <= r0) continue;
+                        const int s0 = std::max(sg.row0, r0);
+                        const int s1 = std::min(sg.row0 + sg.rows, r0 + tlen);
+                        const int sn = s1 - s0;
+                        const int64_t lkb = std::max<int64_t>(1, (sg.keys + N - 1) / N);
+                        const SdsaCache& sc = sg.s->tp_caches_[r][(size_t) sdsa_state];
+                        idx_scores_split(qf + (size_t) s0 * H * g_.idx_dim, qw + (size_t) s0 * H, pos_p[r] + s0, sn, H,
+                                         g_.top_k, sc, sg.keys, r, N, sw.scores, lkb, st[r]);
+                        idx_topk_cand_split(sw.scores, lkb, pos_p[r] + s0, sn, g_.top_k, sg.keys, r, N,
+                                            sw.cand + (size_t) (s0 - r0) * g_.top_k, sw.cand_cnt + (s0 - r0), sw.top_scr, st[r]);
+                    }
+                } else {
+                    const SdsaCache& sc = tp_caches_[r][(size_t) sdsa_state];
+                    idx_scores_split(qf + (size_t) r0 * H * g_.idx_dim, qw + (size_t) r0 * H, pos_p[r] + r0, tlen, H,
+                                     g_.top_k, sc, max_keys_all, r, N, sw.scores, max_local_all, st[r]);
+                    idx_topk_cand_split(sw.scores, max_local_all, pos_p[r] + r0, tlen, g_.top_k, max_keys_all, r, N,
+                                        sw.cand, sw.cand_cnt, sw.top_scr, st[r]);
+                }
+            }
+            m_.tp_ar()->sync_peers_to_rank0(vst);
+            cudaSetDevice(m_.device());
+            SplitTopkPtrs spt{};
+            for (int r = 0; r < N; ++r) {
+                spt.cand[r] = bs.tp_sdsa[r].cand;
+                spt.cand_cnt[r] = bs.tp_sdsa[r].cand_cnt;
+                spt.sel_out[r] = bs.tp_sdsa[r].sel;
+                spt.sel_cnt_out[r] = bs.tp_sdsa[r].sel_cnt;
+            }
+            idx_topk_global_merge_split(spt, N, pos_p[0] + r0, tlen, g_.top_k, bs.tp_merged_cand, st[0]);
+            m_.tp_ar()->sync_rank0_to_peers(vst);
+        }
+
+        const float* po_p[TpAllReduce::kMaxRanks] = {};
+        const SdsaPart* pml_p[TpAllReduce::kMaxRanks] = {};
+        float* out_f32_p[TpAllReduce::kMaxRanks] = {};
+        void* out_q8_p[TpAllReduce::kMaxRanks] = {};
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            TpSdsaWork& sw = bs.tp_sdsa[r];
+            const SdsaCache& sc = batch ? segs_[0].s->tp_caches_[r][(size_t) sdsa_state] : tp_caches_[r][(size_t) sdsa_state];
+            const uint8_t* const* rkv = batch ? (sw.row_kv + (size_t) sdsa_state * kBatchCap + r0) : nullptr;
+            sdsa_attend_split_partial(q_full_p[r] + (size_t) r0 * qd, qd, pos_p[r] + r0, sw.sel, sw.sel_cnt, tlen, g_.n_head,
+                                      g_.top_k, attn_scale, sc, max_keys_all, r, N, sw.attn_scr, sw.part_o, sw.part_ml, st[r],
+                                      rkv);
+            po_p[r] = sw.part_o;
+            pml_p[r] = sw.part_ml;
+            if (chunk) out_f32_p[r] = ((r == 0) ? w.att : tw[r]->att) + (size_t) r0 * qh;
+            else out_q8_p[r] = static_cast<uint8_t*>(r == 0 ? w.xq : tw[r]->xq) + (size_t) r0 * q8_row_bytes_h;
+        }
+        m_.tp_ar()->lse_reduce_scatter(po_p, pml_p, chunk ? out_f32_p : nullptr, chunk ? nullptr : out_q8_p, vst, tlen,
+                                       g_.n_head, !chunk, rotate_nvfp4);
+    }
+
+    // Column-sharded attn_out across all ranks + ONE AllReduce.
+    for (int r = 0; r < N; ++r) {
+        cudaSetDevice(m_.tp_dev(r));
+        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        if (r == 0) {
+            if (chunk) prompt_->mx8(sr.out, w.att, rows, w.upd, st[0]);
+            else bk::native_mxfp8_mmvq(sr.out.w, w.xq, w.upd, (int) sr.out.K, (int) sr.out.rows, rows, st[0]);
+        } else if (chunk) {
+            prompt_->tp_mx8(r, sr.out, tw[r]->att, rows, tw[r]->upd, st[r]);
+        } else {
+            bk::native_mxfp8_mmvq(sr.out.w, tw[r]->xq, tw[r]->upd, (int) sr.out.K, (int) sr.out.rows, rows, st[r]);
+        }
+    }
+    cudaSetDevice(m_.device());
+    m_.tp_ar()->allreduce(upd_cp, nullptr, upd_p, vst, (int64_t) rows * E);
+}
+
 void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
     const int N = m_.tp_size();
     const int E = g_.n_embd;
@@ -667,6 +866,41 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
             }
             cudaSetDevice(m_.device());
             m_.tp_ar()->allreduce(upd_cp, nullptr, upd_p, vst, (int64_t) rows * E);
+            for (int r = 0; r < N; ++r) {
+                const BlockWeights& br = m_.tp_blocks(r)[bi];
+                pend[r] = {upd_p[r], br.attn.write, br.attn.retain};
+            }
+        } else if (m_.tp_sdsa_sharded()) {
+            // Phase 2 Split-KV + SDSA TP across all N ranks.
+            if (b0.moe.layer >= 0) {
+                step_r(0, {b0.moe.read, b0.moe.norm, w.xr, nullptr}, {b0.attn.read, b0.attn_norm, w.xa, xq0}, 2);
+                if (fork) {
+                    moe_route(w, b0.moe, w.xr, rows, true);
+                    cudaEventRecord(fork_ev_, stream_);
+                    cudaStreamWaitEvent(side_, fork_ev_, 0);
+                    std::swap(stream_, side_);
+                    {
+                        const bk::PdlScope pdl(true, true);
+                        decode_own(w, b0.moe, rows);
+                    }
+                    std::swap(stream_, side_);
+                    cudaEventRecord(join_ev_, side_);
+                } else {
+                    moe_start(w, b0.moe, w.xr, rows, true, true, false);
+                }
+                for (int r = 1; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    const BlockWeights& br = m_.tp_blocks(r)[bi];
+                    step_r(r, {br.attn.read, br.attn_norm, tw[r]->xa, xq_of(r)}, {}, 1);
+                }
+            } else {
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    const BlockWeights& br = m_.tp_blocks(r)[bi];
+                    step_r(r, {br.attn.read, br.attn_norm, xa_of(r), xq_of(r)}, {}, 1);
+                }
+            }
+            sdsa_tp(w, (int) bi, b0.state, rows, keys, chunk, batch);
             for (int r = 0; r < N; ++r) {
                 const BlockWeights& br = m_.tp_blocks(r)[bi];
                 pend[r] = {upd_p[r], br.attn.write, br.attn.retain};

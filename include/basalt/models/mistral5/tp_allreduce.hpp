@@ -5,6 +5,8 @@
 // so TP ranks can simultaneously host PeerExperts and in-place peer prefill without any possibility of deadlock.
 #pragma once
 
+#include "basalt/models/mistral5/kernels.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -18,6 +20,11 @@ public:
     static constexpr size_t kSmallMaxFloats = 64ull * 3072ull;
     /// Prefill slice size for ring AllReduce / tree Broadcast (6 MiB BF16 per rank, divisible by 16).
     static constexpr size_t kLargeSliceFloats = 1024ull * 3072ull;
+    /// Split-KV AllGather slice (rows per push) and max per-row width (qh + iqh <= 1152 BF16/rank for TP=4/2: use 2304 for TP=2).
+    static constexpr int kAgSliceRows = 512;
+    static constexpr size_t kAgRowFloatsMax = 2048 + 256;   // supports both TP=2 (2304) and TP=4 (1152)
+    /// Split-KV LSE Reduce-Scatter tile limit (rows per call).
+    static constexpr int kLseTileRows = 128;
 
     TpAllReduce() = default;
     ~TpAllReduce();
@@ -47,6 +54,23 @@ public:
     void gather_table_rows_p2p(const uint8_t* const* rank_w, int64_t rows_per_rank, int64_t row_bytes, const int32_t* ids,
                                int64_t k, uint8_t* dst, void* stream0) const;
 
+    /// Non-spinning BF16 P2P AllGather of local Q (`[rows][qh]`, stride `ld_q`) and indexer Q (`[rows][iqh]`, stride `iqh`)
+    /// into contiguous `q_full[r]` (`[rows][N*qh]`) and `iq_full[r]` (`[rows][N*iqh]`) on all ranks.
+    void allgather_q_iq(const float* const* q_local, int64_t ld_q, const float* const* iq_local,
+                        float* const* q_full, float* const* iq_full, void* const* streams,
+                        int rows, int64_t qh, int64_t iqh);
+
+    /// Non-spinning FP32 LSE Reduce-Scatter over Split-KV partial attention outputs (`rows <= kLseTileRows`):
+    /// each rank `r` pushes only destination rank `p`'s `heads / N` Q-heads to `p`, and each rank `p` merges all `N`
+    /// partials in exact FP32, optionally applies Hadamard-256 (`rotate_nvfp4`), and writes either Q8_1 or FP32.
+    void lse_reduce_scatter(const float* const* part_o, const SdsaPart* const* part_ml,
+                            float* const* out_f32, void* const* out_q8, void* const* streams,
+                            int rows, int heads, bool use_q8, bool rotate_nvfp4);
+
+    /// Hardware-event barriers between rank 0 and peer ranks 1..N-1 (0 spinning SMs).
+    void sync_peers_to_rank0(void* const* streams);
+    void sync_rank0_to_peers(void* const* streams);
+
     int n_ranks() const { return n_ranks_; }
     int dev(int rank) const { return dev_[rank]; }
     bool active() const { return ready_; }
@@ -66,6 +90,11 @@ private:
     // Large prefill staging on dev_[r]: send/recv BF16 buffers of kLargeSliceFloats.
     uint16_t* large_send_[kMaxRanks] = {};
     uint16_t* large_recv_[kMaxRanks] = {};
+    // Split-KV AllGather Q+idx_q ping-pong staging on dev_[r]: [2 slots][n_ranks][kAgSliceRows][kAgRowFloatsMax] BF16.
+    uint16_t* ag_buf_[kMaxRanks] = {};
+    // Split-KV LSE Reduce-Scatter ping-pong staging on dev_[r]: [2 slots][kLseTileRows][kSdsaMaxHeads][kSdsaHeadDim] FP32.
+    float* lse_o_[kMaxRanks] = {};
+    SdsaPart* lse_ml_[kMaxRanks] = {};
 
     // Hardware synchronization events (created on dev_[r], cudaEventDisableTiming).
     void* ev_sready_[kMaxRanks][2] = {};
@@ -73,7 +102,15 @@ private:
     void* ev_lready_[kMaxRanks] = {};
     void* ev_ldone_[kMaxRanks] = {};
     void* ev_gather_[kMaxRanks] = {};
+    void* ev_ag_ready_[kMaxRanks][2] = {};
+    void* ev_ag_done_[kMaxRanks][2] = {};
+    void* ev_lse_ready_[kMaxRanks][2] = {};
+    void* ev_lse_done_[kMaxRanks][2] = {};
+    void* ev_p2r_[kMaxRanks] = {};
+    void* ev_r2p_ = nullptr;
     uint64_t small_step_ = 0;
+    uint64_t ag_step_ = 0;
+    uint64_t lse_step_ = 0;
     bool large_used_ = false;
 };
 

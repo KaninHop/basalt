@@ -102,11 +102,20 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
 
 KvFmt mtp_format(KvFmt kv) { return kv == KvFmt::Nvfp4 ? kv : KvFmt::Bf16; }
 
+std::vector<uint64_t> sdsa_cell_sizes(const Geometry& g, KvFmt kv) {
+    std::vector<uint64_t> per;
+    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    return per;
+}
+
+std::vector<uint64_t> mtp_cell_sizes(const Geometry& g, KvFmt kv) {
+    return {(uint64_t) kv_row_bytes(mtp_format(kv)), (uint64_t) kIdxRowBytes};
+}
+
 // A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
 // attention layer's key/value row and indexer key, then the MTP block's.
 std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
-    std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    std::vector<uint64_t> per = sdsa_cell_sizes(g, kv);
     if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(mtp_format(kv)), (uint64_t) kIdxRowBytes});
     return per;
 }
@@ -200,6 +209,18 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
+uint64_t sdsa_cell_bytes(const Geometry& g, KvFmt kv) {
+    uint64_t sum = 0;
+    for (const uint64_t b : sdsa_cell_sizes(g, kv)) sum += (b + 15) / 16 * 16;
+    return sum;
+}
+
+uint64_t mtp_cell_bytes(const Geometry& g, KvFmt kv) {
+    uint64_t sum = 0;
+    for (const uint64_t b : mtp_cell_sizes(g, kv)) sum += (b + 15) / 16 * 16;
+    return sum;
+}
+
 uint64_t slot_bytes(const Geometry& g, bool mtp) {
     return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
 }
@@ -247,16 +268,24 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
 
-bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs) {
+bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs,
+                   bool tp_sdsa_sharded) {
     tw = TpWork{};
     tw.R = R;
     GdpShape gs = g.gdp;
     gs.heads /= tp_size;
     const int64_t E = g.n_embd;
     const int64_t cc = gs.conv_cols(), oc = gs.out_cols();
+    const int64_t qd = (int64_t) g.n_head * g.head_dim;
+    const int64_t qh = qd / tp_size;
+    const int64_t kv_rows = 2 * g.head_dim;
+    const int64_t idx_full = (int64_t) g.idx_heads * g.idx_dim;
+    const int64_t iqh = idx_full / tp_size;
+    const int64_t kwr = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     const int64_t ff_shard = g.n_ff / tp_size;
     const int64_t wide_ff = std::max<int64_t>(ff_shard, 4096 / tp_size);
-    const int64_t wide_q8 = std::max<int64_t>({E, wide_ff, oc});
+    const int64_t wide_q8 = std::max<int64_t>({E, wide_ff, oc, tp_sdsa_sharded ? qh : (int64_t) 0});
+    const int64_t proj_cols = std::max<int64_t>(cc + oc, tp_sdsa_sharded ? (qh + kv_rows) : (int64_t) 0);
     bool ok = true;
     auto f = [&](int64_t n) { return (float*) core::device_take(bufs, (size_t) std::max<int64_t>(n, 4) * 4, ok); };
     tw.streams = f((int64_t) R * kStreams * E);
@@ -264,12 +293,21 @@ bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk
     tw.xf = chunk ? tw.xa : f((int64_t) R * E);
     tw.upd = f((int64_t) R * E);
     tw.hn = chunk ? tw.xa : f((int64_t) R * E);
-    tw.proj = f((int64_t) R * (cc + oc));
-    tw.conv = f((int64_t) R * cc);
+    tw.proj = f((int64_t) R * proj_cols);
+    tw.conv = f((int64_t) R * std::max<int64_t>(cc, tp_sdsa_sharded ? qd : (int64_t) 0));
     tw.ab = f((int64_t) R * gs.heads * (1 + gs.n + (chunk ? gs.rec_n() : 0)));
     tw.go = f((int64_t) R * oc);
     tw.gn = f((int64_t) R * oc);
     tw.ffh = chunk ? nullptr : f((int64_t) R * wide_ff);
+    if (tp_sdsa_sharded) {
+        tw.q_full = tw.conv;
+        tw.kw = f((int64_t) R * kwr);
+        tw.iq = f((int64_t) R * iqh);
+        tw.iq_full = f((int64_t) R * idx_full);
+        tw.qf = f((int64_t) R * idx_full);
+        tw.qw = f((int64_t) R * kIdxMaxHeads);
+        tw.att = chunk ? f((int64_t) R * qh) : nullptr;
+    }
     tw.xq = chunk ? nullptr : core::device_take(bufs, q8_bytes(R, wide_q8), ok);
     tw.io = (int32_t*) core::device_take(bufs, (size_t) 2 * R * 4, ok);
     return ok;
@@ -292,11 +330,27 @@ BatchScratch::~BatchScratch() {
         if (tp_gseg[r]) cudaFree(tp_gseg[r]);
         if (tp_logits[r]) cudaFree(tp_logits[r]);
         if (tp_gseg_h[r]) cudaFreeHost(tp_gseg_h[r]);
+        if (tp_row_kv_h[r]) cudaFreeHost(tp_row_kv_h[r]);
+        for (void* p : tp_sdsa[r].bufs) cudaFree(p);
+        tp_sdsa[r].bufs.clear();
+        tp_sdsa[r] = TpSdsaWork{};
         tp_gseg[r] = nullptr;
         tp_logits[r] = nullptr;
         tp_gseg_h[r] = nullptr;
+        tp_row_kv_h[r] = nullptr;
     }
     if (tp_size > 1) cudaSetDevice(tp_dev[0]);
+    if (tp_row_kv_h[0]) {
+        cudaFreeHost(tp_row_kv_h[0]);
+        tp_row_kv_h[0] = nullptr;
+    }
+    for (void* p : tp_sdsa[0].bufs) cudaFree(p);
+    tp_sdsa[0].bufs.clear();
+    tp_sdsa[0] = TpSdsaWork{};
+    if (tp_merged_cand) {
+        cudaFree(tp_merged_cand);
+        tp_merged_cand = nullptr;
+    }
     if (tp_logits[0]) {
         cudaFree(tp_logits[0]);
         tp_logits[0] = nullptr;
@@ -310,9 +364,10 @@ BatchScratch::~BatchScratch() {
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
-                int tp_size, const int* tp_devs, bool tp_head_sharded) {
+                int tp_size, const int* tp_devs, bool tp_head_sharded, bool tp_sdsa_sharded) {
     b.shared.set_slots(slots);
     b.tp_size = tp_size;
+    b.tp_sdsa_sharded = tp_sdsa_sharded;
     if (tp_devs)
         for (int r = 0; r < tp_size; ++r) b.tp_dev[r] = tp_devs[r];
     bool ok = true;
@@ -342,9 +397,9 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         }
         for (int r = 1; r < tp_size; ++r) {
             cudaSetDevice(b.tp_dev[r]);
-            bool rok = tp_work_alloc(b.tp_solo[r], g, tp_size, kRows, false, b.tp_solo[r].bufs);
+            bool rok = tp_work_alloc(b.tp_solo[r], g, tp_size, kRows, false, b.tp_solo[r].bufs, tp_sdsa_sharded);
             if (rok && rows > 0) {
-                rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs);
+                rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs, tp_sdsa_sharded);
                 rok = rok && cudaMalloc(&b.tp_gseg[r], (size_t) bk::kWindowSegsMax * sizeof(GdpSeg)) == cudaSuccess;
                 rok = rok && cudaHostAlloc((void**) &b.tp_gseg_h[r], (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg),
                                            cudaHostAllocPortable) == cudaSuccess;
@@ -358,6 +413,45 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
             }
         }
         cudaSetDevice(prev);
+        if (tp_sdsa_sharded) {
+            const int64_t local_ctx = (context + tp_size - 1) / tp_size;
+            const int64_t score_cap = std::max<int64_t>(4ll << 20, 16ll * local_ctx);
+            const size_t tile = (size_t) TpAllReduce::kLseTileRows;
+            const size_t tk = (size_t) g.top_k;
+            const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kBatchCap * sizeof(void*);
+            for (int r = 0; r < tp_size; ++r) {
+                cudaSetDevice(b.tp_dev[r]);
+                TpSdsaWork& sw = b.tp_sdsa[r];
+                sw.score_cap = score_cap;
+                bool rok = true;
+                auto a = [&](size_t bytes) { return core::device_take(sw.bufs, std::max<size_t>(bytes, 16), rok); };
+                sw.scores = (float*) a((size_t) score_cap * sizeof(float));
+                sw.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes((int) tile, g.top_k, local_ctx), 256));
+                sw.cand = (uint64_t*) a(tile * tk * sizeof(uint64_t));
+                sw.cand_cnt = (int32_t*) a(tile * sizeof(int32_t));
+                sw.sel = (int32_t*) a(tile * tk * sizeof(int32_t));
+                sw.sel_cnt = (int32_t*) a(tile * sizeof(int32_t));
+                sw.attn_scr = a(split_attn_scratch_bytes((int) tile, g.n_head, g.top_k, local_ctx));
+                sw.part_o = (float*) a(tile * (size_t) g.n_head * (size_t) g.head_dim * sizeof(float));
+                sw.part_ml = (SdsaPart*) a(tile * (size_t) g.n_head * sizeof(SdsaPart));
+                if (rows > 0) {
+                    sw.row_kv = (const uint8_t**) a(2 * rk_bytes);
+                    sw.row_ik = sw.row_kv + (size_t) g.sdsa_layers() * (size_t) kBatchCap;
+                    rok = rok && cudaHostAlloc((void**) &b.tp_row_kv_h[r], (size_t) kStage * 2 * rk_bytes,
+                                               cudaHostAllocPortable) == cudaSuccess;
+                }
+                if (r == 0 && rok) {
+                    rok = cudaMalloc(&b.tp_merged_cand, tile * (size_t) tp_size * tk * sizeof(uint64_t)) == cudaSuccess;
+                }
+                if (!rok) {
+                    cudaGetLastError();
+                    cudaSetDevice(prev);
+                    err = "out of device memory for TP Split-KV scratch on GPU " + std::to_string(b.tp_dev[r]);
+                    return false;
+                }
+            }
+            cudaSetDevice(prev);
+        }
     }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
@@ -420,7 +514,7 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, tp_size_, tp_dev_, tp_head_sharded_);
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, tp_size_, tp_dev_, tp_head_sharded_, tp_sdsa_sharded_);
 }
 
 Session::~Session() {
@@ -432,7 +526,16 @@ Session::~Session() {
         tp_bufs_[r].clear();
     }
     if (m_.tp_size() > 1) cudaSetDevice(m_.device());
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    if (backed_ > 0) {
+        if (m_.tp_sdsa_sharded()) {
+            for (int r = 0; r < m_.tp_size(); ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                tp_sdsa_pk_[r].trim(0, m_.tp_kv_pool(r));
+            }
+            cudaSetDevice(m_.device());
+        }
+        pk_.trim(0, m_.kv_pool());
+    }
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -454,14 +557,45 @@ bool Session::init(std::string& err) {
     w_ = m_.batch().solo;
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
-    std::vector<void*> at;
-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
-    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-    for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], mtp_format(m_.kv_fmt()), cs_};
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        const int64_t lctx = m_.tp_local_ctx();
+        const std::vector<uint64_t> ss = sdsa_cell_sizes(g_, m_.kv_fmt());
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            std::vector<void*> rat;
+            const int64_t rcs = tp_sdsa_pk_[r].add_cells(ss, lctx, rat, err);
+            if (rcs == 0) {
+                cudaSetDevice(m_.device());
+                return false;
+            }
+            if (r == 0) cs_sdsa_ = rcs;
+            tp_sdsa_cells_[r] = (uint8_t*) *std::min_element(rat.begin(), rat.end());
+            tp_caches_[r].assign((size_t) g_.sdsa_layers(), SdsaCache{});
+            for (size_t i = 0; i < tp_caches_[r].size(); ++i)
+                tp_caches_[r][i] = SdsaCache{(uint8_t*) rat[2 * i], (uint8_t*) rat[2 * i + 1], m_.kv_fmt(), rcs};
+        }
+        cudaSetDevice(m_.device());
+        caches_ = tp_caches_[0];
+        if (mtp) {
+            std::vector<void*> mat;
+            cs_mtp_ = pk_.add_cells(mtp_cell_sizes(g_, m_.kv_fmt()), m_.context(), mat, err);
+            if (cs_mtp_ == 0) return false;
+            mtp_cells_ = (uint8_t*) *std::min_element(mat.begin(), mat.end());
+            mtp_cache_ = SdsaCache{(uint8_t*) mat[0], (uint8_t*) mat[1], mtp_format(m_.kv_fmt()), cs_mtp_};
+        }
+        cs_ = cs_mtp_;
+        cells_ = mtp_cells_;
+    } else {
+        std::vector<void*> at;
+        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
+        if (cs_ == 0) return false;
+        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+        for (size_t i = 0; i < caches_.size(); ++i)
+            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
+        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], mtp_format(m_.kv_fmt()), cs_};
+    }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
     if (!fixed) return false;
