@@ -114,13 +114,11 @@ void test_peer_exchange() {
                 }
                 const auto link = [&](int l) {
                     PeerLink k;
-                    k.go = go + (size_t) l * kPeerFlagStride;
-                    k.ids = p_ids + (size_t) l * kPeerPairs;
-                    k.lat = p_lat + (size_t) l * kPeerRows * width;
+                    k.n_peers = 1;
+                    k.sides[0] = {go + (size_t) l * kPeerFlagStride, p_ids + (size_t) l * kPeerPairs,
+                                  p_lat + (size_t) l * kPeerRows * width, done + (size_t) l * kPeerFlagStride, back};
                     k.sent = sent + l;
                     k.arrive = arrive;
-                    k.done = done + (size_t) l * kPeerFlagStride;
-                    k.rows = back;
                     k.has = has + (size_t) l * kExperts;
                     k.lost = lost;
                     return k;
@@ -261,9 +259,9 @@ void test_dual_exchange() {
             };
             const auto link = [&](int l) {
                 PeerLink k;
-                const PeerSide a = side(0, l);
-                k.go = a.go, k.ids = a.ids, k.lat = a.lat, k.done = a.done, k.rows = a.rows;
-                k.second = side(1, l);
+                k.n_peers = 2;
+                k.sides[0] = side(0, l);
+                k.sides[1] = side(1, l);
                 k.sent = sent + l;
                 k.arrive = arrive;
                 k.has = has + (size_t) l * kExperts;
@@ -412,17 +410,10 @@ void bench_exchange(int n_cards) {
             cudaEventRecord(t0, sm);
             for (int l = 0; l < kLayers; ++l) {
                 PeerLink k;
-                k.go = go[0] + (size_t) l * kPeerFlagStride;
-                k.ids = p_ids[0] + (size_t) l * kPeerPairs;
-                k.lat = p_lat[0] + (size_t) l * kPeerRows * kWidth;
-                k.done = done[0] + (size_t) l * kPeerFlagStride;
-                k.rows = back[0];
-                if (n_cards == 2) {
-                    k.second.go = go[1] + (size_t) l * kPeerFlagStride;
-                    k.second.ids = p_ids[1] + (size_t) l * kPeerPairs;
-                    k.second.lat = p_lat[1] + (size_t) l * kPeerRows * kWidth;
-                    k.second.done = done[1] + (size_t) l * kPeerFlagStride;
-                    k.second.rows = back[1];
+                k.n_peers = n_cards;
+                for (int c = 0; c < n_cards; ++c) {
+                    k.sides[c] = {go[c] + (size_t) l * kPeerFlagStride, p_ids[c] + (size_t) l * kPeerPairs,
+                                  p_lat[c] + (size_t) l * kPeerRows * kWidth, done[c] + (size_t) l * kPeerFlagStride, back[c]};
                 }
                 k.sent = sent + l;
                 k.arrive = arrive;

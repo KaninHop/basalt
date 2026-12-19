@@ -259,7 +259,8 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
 void Session::experts_beside(Work& w, int rows) {
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
-    prompt_->experts(scan_fork_, w.ids, rows, w.ex_rows, side_);
+    if (!prompt_->experts_ep_start(scan_fork_, w.ids, w.rw, rows, w.ex_rows, side_))
+        prompt_->experts(scan_fork_, w.ids, rows, w.ex_rows, side_);
     cudaEventRecord(join_ev_, side_);
     scan_fork_ = -1;
 }
@@ -274,7 +275,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         if (beside) {   // the experts read only this block's pre-mixer inputs: they run beside its mixer
             scan_fork_ = mw.layer;
             if (!at_scan) experts_beside(w, rows);
-        } else {
+        } else if (!prompt_->experts_ep_start(mw.layer, w.ids, w.rw, rows, w.ex_rows, stream_)) {
             prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
         }
     } else {
@@ -291,7 +292,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (!(prompt_rows(rows) && prompt_->experts_ep_finish(rows, mw.lat_norm, g_.rms_eps, w.latn, stream_)))
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 

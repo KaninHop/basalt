@@ -153,22 +153,16 @@ struct PeerDirect::Impl {
         x.lost = lost;
         int slot = 0;
         for (const size_t i : order(l)) {
+            if (slot >= kPeerMaxSides) break;
             const Side& s = sides[i];
-            if (slot == 0) {
-                x.go = s.go + (size_t) l * kPeerFlagStride;
-                x.ids = s.ids + (size_t) l * pcap;
-                x.lat = s.lat + (size_t) l * rcap * LT;
-                x.done = done_of(i) + (size_t) l * kPeerFlagStride;
-                x.rows = rows_of(i);
-            } else if (slot == 1) {
-                x.second.go = s.go + (size_t) l * kPeerFlagStride;
-                x.second.ids = s.ids + (size_t) l * pcap;
-                x.second.lat = s.lat + (size_t) l * rcap * LT;
-                x.second.done = done_of(i) + (size_t) l * kPeerFlagStride;
-                x.second.rows = rows_of(i);
-            }
-            ++slot;
+            PeerSide& ps = x.sides[slot++];
+            ps.go = s.go + (size_t) l * kPeerFlagStride;
+            ps.ids = s.ids + (size_t) l * pcap;
+            ps.lat = s.lat + (size_t) l * rcap * LT;
+            ps.done = done_of(i) + (size_t) l * kPeerFlagStride;
+            ps.rows = rows_of(i);
         }
+        x.n_peers = slot;
         return x;
     }
 
@@ -379,8 +373,8 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         p.sides[(size_t) c].layers.push_back(l);
     }
     if (tier.peer_split().on()) {   // every card holds a share of every layer: every layer runs a chain on each of them
-        if (peers.size() > 2) {
-            why = "more than two second cards share a layer";
+        if (peers.size() > (size_t) kPeerMaxSides) {
+            why = "more than " + std::to_string(kPeerMaxSides) + " second cards share a layer";
             return nullptr;
         }
         for (Impl::Side& s : p.sides) {
@@ -483,8 +477,12 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             why = "cannot clear the main card's scratch words";
             return nullptr;
         }
-        w.go = words, w.sent = words + kPeerFlagStride, w.done = words + 2 * kPeerFlagStride;
-        w.ids = ids, w.lat = lat, w.arrive = count, w.rows = p.rows, w.has = p.has, w.lost = p.lost;
+        w.n_peers = 1;
+        w.sides[0] = {words, ids, lat, words + 2 * kPeerFlagStride, p.rows};
+        w.sent = words + kPeerFlagStride;
+        w.arrive = count;
+        w.has = p.has;
+        w.lost = p.lost;
         peer_wait(w, nullptr);   // before the send: its count is still 0
         peer_send(w, ids, lat, 1, p.k, p.LT, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {

@@ -88,8 +88,9 @@ constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // that flag. Both flags count the layer's windows (`sent` is this card's count), so neither side needs the other's epoch.
 // Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
 constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
+constexpr int kPeerMaxSides = 5;                      ///< peer cards that may share a layer card to card (main + up to 5 peers = 6 GPUs)
 constexpr unsigned long long kPeerWaitNs = 10000000000ull;
-/// The wires of a layer's second card, when two second cards share the layer (PeerLink::has is then 1 or 2 a pair).
+/// The wires of one peer card for a layer (`PeerLink::has` is its 1-based slot index `1..n_peers`).
 struct PeerSide {
     unsigned long long* go = nullptr;           ///< that card's flag for the layer
     int32_t* ids = nullptr;                     ///< that card's [kPeerPairs] choices
@@ -99,16 +100,12 @@ struct PeerSide {
 };
 /// One layer's wires as the main card's kernels see them.
 struct PeerLink {
-    unsigned long long* go = nullptr;           ///< the peer's flag for the layer
-    int32_t* ids = nullptr;                     ///< the peer's [kPeerPairs] choices
-    float* lat = nullptr;                       ///< the peer's [kPeerRows][width] latent rows
+    int n_peers = 0;                            ///< active entries in `sides` (0..kPeerMaxSides)
+    PeerSide sides[kPeerMaxSides];              ///< per-card wires, ordered by layer home first
     unsigned long long* sent = nullptr;         ///< this card's count of the layer's sends
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
-    const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
-    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
-    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where a peer computes the expert (1: this link's card, 2: `second`)
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: 0 = not on peer, else 1-based index into `sides`
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
-    PeerSide second;                            ///< a second card for the same layer (go null: none)
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {

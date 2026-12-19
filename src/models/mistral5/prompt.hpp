@@ -46,6 +46,11 @@ struct ExpertBufs {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st);
+void filter_owner_ids(const int32_t* ids, const uint8_t* owner, uint8_t owner_id, int32_t* out, int pairs, void* stream);
+void weighted_sum_masked(const float* e, const float* w, const int32_t* ids, int rows, int k, int width, float* part,
+                         void* stream);
+void add_f32_inplace(float* dst, const float* src, int64_t n, void* stream);
+void rms_norm_rows(const float* x, int rows, int width, const float* norm, float eps, float* out, void* stream);
 
 class PromptPath {
 public:
@@ -108,6 +113,12 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Multi-peer in-place prefill: runs Rank 0 + all active peer cards for layer `l` (sliced by `ep_chunk_`),
+    /// summing weighted latent partials into `ep_part_main_`. Called on `st` (may be `side_` under #3388 GDP overlap).
+    bool experts_ep_start(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    /// Final RMSNorm of `ep_part_main_` into `latn` after `experts_ep_start`. Returns true when handled.
+    bool experts_ep_finish(int rows, const float* norm, float eps, float* latn, cudaStream_t st);
+    bool peer_ep_active() const { return peer_ep_; }
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -177,6 +188,41 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+
+    // Multi-peer-per-layer in-place MXFP8/MXFP4 prompt prefill (MISTRAL5_PEER_PREFILL=1, default on for SM120 P2P peers).
+    bool open_peer_ep(int max_rows, std::string& err);
+    void close_peer_ep();
+    uint64_t peer_ep_main_bytes(int max_rows) const;
+    bool peer_ep_ = false;
+    int ep_chunk_ = 0;                               // slice rows per peer launch (4096 -> 2048 -> 1024 -> 512)
+    int ep_main_rows_ = 0;
+    struct PeerEp {
+        int dev = -1;
+        bool active = false;
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev_done = nullptr;
+        std::vector<void*> bufs;
+        ExpertBufs eb;
+        void* xq_lat = nullptr;
+        int32_t* ids = nullptr;
+        int32_t* ids_filt = nullptr;
+        float* rw = nullptr;
+        float* out = nullptr;
+        float* part = nullptr;                       // [ep_chunk_ * LT]
+        float* part_main = nullptr;                  // [ep_chunk_ * LT] on main card
+        const void** up_ptrs = nullptr;
+        const void** dn_ptrs = nullptr;
+        uint8_t* mask = nullptr;                     // [NL * NE] owner ids (0 = main/RAM, c+1 = peer c)
+        std::vector<uint8_t> has_layer;              // [NL] 1 if this peer owns >= 1 expert in layer l
+    };
+    std::vector<PeerEp> ep_peers_;
+    std::vector<void*> ep_main_bufs_;
+    uint8_t* ep_mask_ = nullptr;                     // [NL * NE] on main card
+    int32_t* ep_ids_main_ = nullptr;                 // [ep_chunk_ * k] on main card
+    float* ep_part_main_ = nullptr;                  // [rows_ * LT] on main card
+    void* ep_tmp_lat_ = nullptr;                     // [act_bytes(ep_chunk_, LT)] on main card
+    const float* ep_lat_src_ = nullptr;              // source FP32 latent rows passed to latent()
+    cudaEvent_t ep_ev_ready_ = nullptr;              // recorded on caller stream before peer cards pull slice inputs
 };
 
 }  // namespace basalt::models::mistral5

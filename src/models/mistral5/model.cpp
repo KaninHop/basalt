@@ -468,7 +468,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
     s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
-    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
+    // Prompt passes stage every off-card expert. Leave room on peers for in-place peer prefill buffers (SM120+)
+    // or RAM source mapping.
     if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
         const uint64_t unit = slot * layers;
@@ -477,6 +478,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         if (s.peer_prefill_reserve_bytes)
             basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
                               (double) s.peer_prefill_reserve_bytes / kMiB);
+    } else if (req.gpus.cards.size() > 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
+               req.peer_reserve_mib == model::flag_default::peer_reserve_mib) {
+        bool has_sm120_peer = false;
+        for (size_t c = 1; c < req.gpus.cards.size(); ++c) {
+            if (req.gpus.cards[c].info.cc_major >= 12) has_sm120_peer = true;
+        }
+        if (has_sm120_peer) {
+            s.peer_prefill_reserve_bytes = 512ull << 20;
+            basalt::log::info(s.area.c_str(), "peer headroom for in-place peer prefill: 512.0 MiB extra per peer");
+        }
     }
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
