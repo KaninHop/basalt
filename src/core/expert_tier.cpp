@@ -179,6 +179,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!peer_open(s_.gpus, err)) return false;
     for (const auto& p : peers_) peer_init_room_.push_back(p->room());
     const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
+    if (s_.peer_no_stage && !peers_.empty() && uniform_peer_slots > 0 && reserve.per_off > 0 && !any_per_expert) {
+        const int left_for_main = std::max(0, n_expert_ - std::min(uniform_peer_slots, n_expert_));
+        main_homes = (int) core::policy::homes_beside(free_b + floor_credit(reserve.homes),
+                                                      reserve.homes + vram_floor, one_each, reserve.per_off,
+                                                      left_for_main);
+        if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        main_homes_ = main_homes;
+    }
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
         if (!any_per_expert || peers_.empty()) return 0;
@@ -690,15 +698,43 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
     bool per_expert = false;
     for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
     if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
-        std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
         uint64_t all_unit = 0;
-        for (size_t c = 0; c < blocks_.lo.size(); ++c)
-            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
-                const uint64_t u = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
-                block_unit[c] += u;
-                all_unit += u;
+        for (int l = 0; l < n_layers_; ++l) all_unit += (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+        uint64_t prefill_keep = 0;
+        if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
+            uint64_t min_room = peers_[0]->room();
+            for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
+            prefill_keep = peer_prefill_keep(min_room);
+        }
+        std::vector<uint64_t> eff_room;
+        eff_room.reserve(peers_.size());
+        for (const auto& peer : peers_) eff_room.push_back(peer->room());
+        if (!s_.gpus.given.empty() && eff_room.size() > 1) {
+            const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
+            if (sh.size() == eff_room.size()) {
+                uint64_t all = 0;
+                for (uint64_t r : eff_room) all += r;
+                for (size_t c = 0; c < eff_room.size(); ++c)
+                    eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
             }
-        const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        }
+        std::vector<int> per(peers_.size(), 0);
+        int sum_per = 0;
+        for (size_t c = 0; c < peers_.size(); ++c) {
+            const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep;
+            per[c] = (all_unit > 0 && eff_room[c] > keep)
+                         ? (int) std::min<uint64_t>((uint64_t) n_expert_, (eff_room[c] - keep) / all_unit)
+                         : 0;
+            sum_per += per[c];
+        }
+        while (sum_per > n_expert_) {
+            size_t best = 0;
+            for (size_t c = 1; c < per.size(); ++c)
+                if (per[c] > per[best]) best = c;
+            if (per[best] <= 0) break;
+            --per[best];
+            --sum_per;
+        }
         bool every = true;
         for (int k : per) every = every && k > 0;
         if (every) split_ = core::policy::split_homes(per);

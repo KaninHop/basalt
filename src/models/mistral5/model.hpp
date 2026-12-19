@@ -242,6 +242,8 @@ private:
     int tp_dev_[TpAllReduce::kMaxRanks] = {0, -1, -1, -1};
     bool tp_head_sharded_ = false;
     bool tp_sdsa_sharded_ = false;
+    bool tp_peer_ep_no_stage_ = false;
+    bool tp_keep_homes() const;
     mutable core::SharedKvPool tp_kv_pool_[TpAllReduce::kMaxRanks];
     std::vector<void*> tp_dev_bufs_[TpAllReduce::kMaxRanks];
     std::vector<BlockWeights> tp_blocks_[TpAllReduce::kMaxRanks];

@@ -57,7 +57,6 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 const uint64_t keep = (backed_r == 0) ? (tier->free_floor() + prompt_room) : (64ull << 20);
                 if (!tp_sdsa_pk_[backed_r].back(lpos, m_.tp_kv_pool(backed_r), m_.tp_stream(backed_r), sp, e, keep)) {
                     all_ok = false;
-                    pool_short = sp;
                     break;
                 }
             }
@@ -68,7 +67,6 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 main_ok = pk_.back(positions, m_.kv_pool(), stream_, sp, e, tier->free_floor() + prompt_room);
                 if (!main_ok) {
                     all_ok = false;
-                    pool_short = sp;
                 }
             }
             cudaSetDevice(m_.device());
@@ -78,6 +76,13 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 tp_sdsa_pk_[u].trim(prev_lpos, m_.tp_kv_pool(u));
             }
             cudaSetDevice(m_.device());
+            for (int r = 0; r < N && !pool_short; ++r) {
+                core::SharedKvPool& rpool = m_.tp_kv_pool(r);
+                const std::lock_guard<std::mutex> lk(rpool.mu);
+                uint64_t need = tp_sdsa_pk_[r].growth(lpos);
+                if (r == 0) need += pk_.growth(positions);
+                if (need > rpool.pool.free()) pool_short = true;
+            }
             if (pool_short || !pk_.usable()) {
                 refused = pool_short;
                 err = "the Split-KV caches cannot grow to " + std::to_string(positions) + " positions: " + e;
@@ -91,7 +96,9 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             }
             if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             if (attempt == 0) tier->shrink();
-            else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) lent = true;
+            else if (attempt == 1 && tier->partial_lend() &&
+                     tier->lend(tp_sdsa_pk_[0].growth(lpos) + pk_.growth(positions) + prompt_room))
+                lent = true;
             else {
                 std::string r;
                 if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());

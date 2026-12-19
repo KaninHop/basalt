@@ -177,8 +177,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, int chunk) {
+    return buffer_bytes(g, context, chunk, kPromptScores) + kMargin;
 }
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, scores_); }
@@ -318,7 +318,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
-    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    uint64_t extra = (m_.tp_size() == 1 && most > 0)
+                         ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g)
+                         : 0;
     const auto room = [&](uint64_t& avail) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {

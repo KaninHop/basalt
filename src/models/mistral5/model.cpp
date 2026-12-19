@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -929,6 +930,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     return {};
 }
 
+bool Mistral5Model::tp_keep_homes() const {
+    if (tp_size_ <= 1) return false;
+    const char* env = std::getenv("MISTRAL5_TP_KEEP_HOMES");
+    return !(env && std::strcmp(env, "0") == 0);
+}
+
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
 bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
@@ -1022,6 +1029,18 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
+    const bool keep_homes = tp_keep_homes();
+    bool all_sm120_peers = req.gpus.cards.size() > 1;
+    for (size_t c = 1; c < req.gpus.cards.size(); ++c) {
+        if (req.gpus.cards[c].info.cc_major < 12) all_sm120_peers = false;
+    }
+    const char* ep_env = std::getenv("MISTRAL5_PEER_PREFILL");
+    const bool peer_ep_enabled = !(ep_env && std::strcmp(ep_env, "0") == 0);
+    tp_peer_ep_no_stage_ = keep_homes && all_sm120_peers && peer_ep_enabled;
+    if (keep_homes) {
+        s.keep_homes = true;
+        s.peer_no_stage = tp_peer_ep_no_stage_;
+    }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -1034,9 +1053,23 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
-    res.homes = need + prompt_room;
+    if (keep_homes) {
+        const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::kTpMaxChunk) +
+                                           (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull);
+        const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
+        const uint64_t transient_room = std::max(prompt_chunk_room, vision_room);
+        const uint64_t all_slots_need = kv_pool_.pool.budget() + batch_bytes(g, batch_rows_, ctx_) + kModuleRoom;
+        res.homes = all_slots_need + transient_room;
+        basalt::log::info("basalt mistral5",
+                          "TP=%d homes reserve: %.0f MiB (KV %.0f + scratch %.0f + modules %.0f + prompt/vision %.0f)",
+                          tp_size_, (double) res.homes / kMiB, (double) kv_pool_.pool.budget() / kMiB,
+                          (double) batch_bytes(g, batch_rows_, ctx_) / kMiB, (double) kModuleRoom / kMiB,
+                          (double) transient_room / kMiB);
+    } else {
+        // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+        const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
+        res.homes = need + prompt_room;
+    }
     res.per_off = 2 * slot;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
@@ -1061,11 +1094,19 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {
             int off = 0;
-            for (int e = 0; e < pack_.geo.n_expert; ++e)
-                off += tier_->locate(l, e).dev == nullptr;
+            for (int e = 0; e < pack_.geo.n_expert; ++e) {
+                const core::ExpertTier::Source src = tier_->locate(l, e);
+                if (tp_peer_ep_no_stage_) off += (src.dev == nullptr && src.peer == nullptr);
+                else off += (src.dev == nullptr);
+            }
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        const int chunk = tp_size_ > 1 ? PromptPath::kTpMaxChunk : PromptPath::kHomeChunk;
+        const uint64_t prompt_base = PromptPath::reserve_bytes(pack_.geo, ctx_, chunk) +
+                                     (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
+                                     2ull * (uint64_t) max_off * stage_slot_;
+        const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
+        prompt_reserve_bytes_ = std::max(prompt_base, vision_room);
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }

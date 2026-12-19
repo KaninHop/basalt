@@ -68,7 +68,7 @@ public:
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
     static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, int64_t score_cap = 0);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, int chunk = kHomeChunk);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
