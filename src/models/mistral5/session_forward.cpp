@@ -1436,6 +1436,10 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 mx8(w, m_.head(), w.hn, rows, bs.logits);
             }
         }
+        if (prof) {
+            g_tp_prof.mark_end(kTpHead, p_hd);
+            g_tp_prof.finish(rows, keys);
+        }
         return;
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st[0]);

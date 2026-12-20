@@ -177,7 +177,41 @@ Flow Runtime::dispatch() {
             held = false;                // hold ends as if no line had come
         }
         admit_hold = admit_hold && held;
-        if (!held && !try_next_line(line)) {
+        if (!held && try_next_line(line)) held = true;
+        if (!held && burst_coalesce_until_.time_since_epoch().count() != 0) {
+            size_t act_n = 0;
+            bool all_reading = true;
+            for (const BSlot& b : bs) {
+                if (!b.active) continue;
+                ++act_n;
+                if (b.pend.empty()) all_reading = false;
+            }
+            const Clock::time_point now = Clock::now();
+            if (all_reading && act_n > 0 && act_n < bs.size() && now < burst_coalesce_until_) {
+                const int rem_ms = (int) std::min<int64_t>(
+                    5, std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(burst_coalesce_until_ - now).count()));
+                const int cr = next_line_within(line, rem_ms);
+                if (cr < 0) {
+                    if (!drain_split_pipeline()) return Flow::error;
+                    basalt::log::info("basalt serve", "input pipe closed");
+                    return Flow::quit;
+                }
+                if (cr == 1) {
+                    if (line == "TRACE") {
+                        trace_reply(false);
+                    } else {
+                        held = true;
+                    }
+                }
+                if (!held) {
+                    if (Clock::now() < burst_coalesce_until_) return Flow::next;
+                    burst_coalesce_until_ = {};
+                }
+            } else {
+                burst_coalesce_until_ = {};
+            }
+        }
+        if (!held) {
             if (stdin_lost.load()) {
                 if (!drain_split_pipeline()) return Flow::error;
                 basalt::log::info("basalt serve", "input pipe closed");
@@ -383,10 +417,30 @@ Flow Runtime::dispatch() {
     }
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
+    const bool was_idle = !batch_on();
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
     const Flow flow = run_request();
-    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    if (flow == Flow::next) {
+        if (!batch_on()) {
+            slot_session(0).between_requests();
+            burst_coalesce_until_ = {};
+        } else if (was_idle && bs.size() > 1 && slot_session(0).prefill_batch_rows() > 0) {
+            bool all_reading = true, any_long = false;
+            for (const BSlot& b : bs) {
+                if (!b.active) continue;
+                if (b.pend.empty()) all_reading = false;
+                else if (b.pend.size() >= 256) any_long = true;
+            }
+            static const int coalesce_ms = [] {
+                const char* e = std::getenv("MISTRAL5_BURST_COALESCE_MS");
+                const int v = (e && e[0]) ? std::atoi(e) : 25;
+                return std::max(0, std::min(100, v));
+            }();
+            if (all_reading && any_long && coalesce_ms > 0)
+                burst_coalesce_until_ = Clock::now() + std::chrono::milliseconds(coalesce_ms);
+        }
+    }
     return flow;
 }
 

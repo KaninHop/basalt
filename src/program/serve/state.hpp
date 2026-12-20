@@ -693,6 +693,8 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    // Short idle->burst admission coalesce deadline so concurrent BGEN bursts enter Round 0 together.
+    Clock::time_point burst_coalesce_until_{};
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

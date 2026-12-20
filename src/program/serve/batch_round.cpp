@@ -513,9 +513,9 @@ bool Runtime::batch_round() {
                 const char* e = std::getenv("MISTRAL5_RAGGED_MIN_ROWS");
                 return e && e[0] ? std::max(1, std::atoi(e)) : 32;
             }();
-            static const int ragged_decode_budget = [] {
+            static const int ragged_decode_budget_env = [] {
                 const char* e = std::getenv("MISTRAL5_RAGGED_DECODE_BUDGET");
-                return e && e[0] ? std::max(64, std::atoi(e)) : 512;
+                return e && e[0] ? std::max(64, std::atoi(e)) : 0;
             }();
             if (total_avail > ragged_min_rows) {
                 const int pb_lanes = std::max(1, slot_session(act[0]).prefill_batch_lanes());
@@ -526,7 +526,10 @@ bool Runtime::batch_round() {
                 const size_t nr = reading_slots.size();
                 std::vector<int> alloc(nr, 0);
                 if (active_lanes == 1) {
-                    const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, ragged_decode_budget);
+                    const int decode_budget = ragged_decode_budget_env > 0
+                                                  ? ragged_decode_budget_env
+                                                  : ((decoding_slots.size() == 1 && reading_slots.size() >= 2) ? 1024 : 512);
+                    const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, decode_budget);
                     int rem = budget;
                     while (rem > 0) {
                         int active_r = 0;
