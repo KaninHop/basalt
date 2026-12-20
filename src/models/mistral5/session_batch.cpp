@@ -70,6 +70,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (m_.tp_size() > 1 && batch_captured() && (m_.embedding_host() || m_.tp_sdsa_sharded())) {
+        const bool copy_tok = m_.embedding_host();
+        const bool copy_pos = m_.tp_sdsa_sharded();
+        for (int r = 1; r < m_.tp_size(); ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            TpWork& tw = b.tp_batch[r];
+            const cudaStream_t st = m_.tp_stream(r);
+            if (copy_tok) cudaMemcpyAsync(tw.io, io, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+            if (copy_pos) cudaMemcpyAsync(tw.io + tw.R, io + b.w.R, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+        }
+        cudaSetDevice(m_.device());
+    }
     if (m_.dwm_loaded() && batch_dwm_any_ && !batch_dwm_all_) {
         uint8_t* dh = b.row_dwm_h + (size_t) slot * kTpRowTableCap;
         std::fill(dh, dh + v.w.rows, (uint8_t) 0);
@@ -87,6 +99,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         }
     }
     stage_row_kv(slot, false);
+    if (m_.tp_size() > 1 && batch_captured()) {
+        void* vst[TpAllReduce::kMaxRanks] = {stream_};
+        for (int r = 1; r < m_.tp_size(); ++r) vst[r] = m_.tp_stream(r);
+        m_.tp_ar()->sync_peers_to_rank0(vst);
+    }
     cudaEventRecord(b.stage_ev[slot], stream_);
     return check(err);
 }
@@ -166,27 +183,41 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
             const int E = g_.n_embd;
             const int slot = (int) ((b.stage_n - 1) % kStage);
             const int32_t* io_src = b.io_h + (size_t) slot * 2 * b.w.R;
+            void* vst[TpAllReduce::kMaxRanks] = {stream_};
+            for (int r = 1; r < N; ++r) vst[r] = m_.tp_stream(r);
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            const bool capturing = batch_captured() && cudaStreamIsCapturing(stream_, &cs) == cudaSuccess &&
+                                   cs == cudaStreamCaptureStatusActive;
+            struct CaptureStepGuard {
+                TpAllReduce* ar;
+                bool active;
+                ~CaptureStepGuard() {
+                    if (active) ar->reset_capture_steps();
+                }
+            } guard{m_.tp_ar(), capturing};
+            if (capturing) {
+                m_.tp_ar()->reset_capture_steps();
+                m_.tp_ar()->sync_rank0_to_peers(vst);
+            }
             embed_streams(m_.embedding(), w.io, v.w.rows, E, w.streams, stream_);
             if (m_.embedding_host()) {
                 for (int r = 1; r < N; ++r) {
                     cudaSetDevice(m_.tp_dev(r));
                     TpWork& tw = b.tp_batch[r];
                     const cudaStream_t st = m_.tp_stream(r);
-                    cudaMemcpyAsync(tw.io, io_src, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
-                    if (m_.tp_sdsa_sharded())
-                        cudaMemcpyAsync(tw.io + tw.R, io_src + b.w.R, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+                    if (!batch_captured()) {
+                        cudaMemcpyAsync(tw.io, io_src, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+                        if (m_.tp_sdsa_sharded())
+                            cudaMemcpyAsync(tw.io + tw.R, io_src + b.w.R, (size_t) v.w.rows * 4, cudaMemcpyHostToDevice, st);
+                    }
                     embed_streams(m_.embedding(), tw.io, v.w.rows, E, tw.streams, st);
                 }
                 cudaSetDevice(m_.device());
             } else {
                 float* dsts[TpAllReduce::kMaxRanks] = {};
-                void* vst[TpAllReduce::kMaxRanks] = {stream_};
-                for (int r = 1; r < N; ++r) {
-                    dsts[r] = b.tp_batch[r].streams;
-                    vst[r] = m_.tp_stream(r);
-                }
+                for (int r = 1; r < N; ++r) dsts[r] = b.tp_batch[r].streams;
                 m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) v.w.rows * kStreams * E);
-                if (m_.tp_sdsa_sharded()) {
+                if (m_.tp_sdsa_sharded() && !batch_captured()) {
                     for (int r = 1; r < N; ++r) {
                         cudaSetDevice(m_.tp_dev(r));
                         TpWork& tw = b.tp_batch[r];
@@ -196,6 +227,10 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 }
             }
             body_tp(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+            if (capturing) {
+                m_.tp_ar()->sync_peers_to_rank0(vst);
+                cudaSetDevice(m_.device());
+            }
         } else {
             embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
             body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);

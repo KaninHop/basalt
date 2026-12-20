@@ -21,6 +21,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <set>
@@ -266,7 +267,14 @@ public:
     bool measured_rounds() const override { return true; }
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override {
+        if (m_.tp_size() <= 1) return false;
+        static const bool v = []() {
+            const char* e = std::getenv("MISTRAL5_TP_BATCH_GRAPH");
+            return e && std::atoi(e) != 0;
+        }();
+        return v;
+    }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;

@@ -285,6 +285,16 @@ bool TpAllReduce::init(const int* devs, int n_ranks, std::string& err) {
             err = "cannot create TP r2p event on GPU 0";
             return false;
         }
+        int prio_lo = 0, prio_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        if (cudaStreamCreateWithPriority((cudaStream_t*) &ar_st_[r], cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_ar_in_[r], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            destroy();
+            err = "cannot create TP priority AR stream/event on GPU " + std::to_string(dev_[r]);
+            return false;
+        }
     }
     small_step_ = 0;
     ag_step_ = 0;
@@ -316,6 +326,14 @@ void TpAllReduce::destroy() {
                 cudaEventDestroy((cudaEvent_t) ev_r2p_);
                 ev_r2p_ = nullptr;
             }
+            if (ev_ar_in_[r]) {
+                cudaEventDestroy((cudaEvent_t) ev_ar_in_[r]);
+                ev_ar_in_[r] = nullptr;
+            }
+            if (ar_st_[r]) {
+                cudaStreamDestroy((cudaStream_t) ar_st_[r]);
+                ar_st_[r] = nullptr;
+            }
             for (int s = 0; s < 2; ++s) {
                 if (ev_sready_[r][s]) cudaEventDestroy((cudaEvent_t) ev_sready_[r][s]);
                 if (ev_sdone_[r][s]) cudaEventDestroy((cudaEvent_t) ev_sdone_[r][s]);
@@ -343,10 +361,50 @@ void TpAllReduce::destroy() {
         ev_p2r_[r] = nullptr;
         dev_[r] = -1;
     }
+    if (n_ranks_ > 0 && dev_[0] >= 0) {
+        cudaSetDevice(dev_[0]);
+        for (void* e : prof_evs_) cudaEventDestroy((cudaEvent_t) e);
+    }
+    prof_evs_.clear();
+    prof_recs_.clear();
+    prof_ev_used_ = 0;
+    prof_ = nullptr;
     cudaSetDevice(prev);
     n_ranks_ = 0;
     ready_ = false;
     large_used_ = false;
+}
+
+void* TpAllReduce::prof_take_ev() {
+    if (prof_ev_used_ >= prof_evs_.size()) {
+        cudaEvent_t e = nullptr;
+        cudaSetDevice(dev_[0]);
+        cudaEventCreate(&e);
+        prof_evs_.push_back(e);
+    }
+    return prof_evs_[prof_ev_used_++];
+}
+
+void TpAllReduce::flush_prof() {
+    if (prof_recs_.empty()) return;
+    auto dt = [](void* a, void* b) -> double {
+        if (!a || !b) return 0.0;
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, (cudaEvent_t) a, (cudaEvent_t) b);
+        return (double) ms;
+    };
+    for (const ProfRec& rec : prof_recs_) {
+        if (!rec.bucket) continue;
+        rec.bucket->wait_ldone_ms += dt(rec.ev[0], rec.ev[1]);
+        rec.bucket->pack_ms += dt(rec.ev[1], rec.ev[2]);
+        rec.bucket->rs_wait0_ms += dt(rec.ev[2], rec.ev[3]);
+        rec.bucket->rs_body_ms += dt(rec.ev[3], rec.ev[4]);
+        rec.bucket->ag_body_ms += dt(rec.ev[4], rec.ev[5]);
+        rec.bucket->unpack_ms += dt(rec.ev[5], rec.ev[6]);
+        rec.bucket->calls += 1;
+    }
+    prof_recs_.clear();
+    prof_ev_used_ = 0;
 }
 
 void TpAllReduce::allreduce(const float* const* local, const float* const* extra, float* const* out, void* const* streams, int64_t n) {
@@ -418,10 +476,26 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
         const char* e = std::getenv("MISTRAL5_TP_AR_Q8");
         return !e || std::atoi(e) != 0;
     }();
+    static const bool ar_prio = []() {
+        const char* e = std::getenv("MISTRAL5_TP_AR_PRIO");
+        return !e || std::atoi(e) != 0;
+    }();
 
     int prev = 0;
     cudaGetDevice(&prev);
     const int N = n_ranks_;
+
+    void* eff_st[kMaxRanks] = {};
+    if (ar_prio) {
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(dev_[r]);
+            cudaEventRecord((cudaEvent_t) ev_ar_in_[r], (cudaStream_t) streams[r]);
+            cudaStreamWaitEvent((cudaStream_t) ar_st_[r], (cudaEvent_t) ev_ar_in_[r], 0);
+            eff_st[r] = ar_st_[r];
+        }
+    } else {
+        for (int r = 0; r < N; ++r) eff_st[r] = streams[r];
+    }
 
     for (int64_t off = 0; off < n; off += slice_floats) {
         const int64_t len = std::min<int64_t>(slice_floats, n - off);
@@ -434,18 +508,31 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
             c_off[N] = len;
             for (int c = 0; c <= N; ++c) b_off[c] = (c_off[c] * 9) >> 3;
 
-            // Pack each 128-float-aligned chunk into [int8 q[clen] | fp16 s[clen/16]].
+            ProfRec rec{};
+            const bool do_prof = (prof_ != nullptr);
+            if (do_prof) {
+                rec.bucket = prof_;
+                cudaSetDevice(dev_[0]);
+                rec.ev[0] = prof_take_ev();
+                cudaEventRecord((cudaEvent_t) rec.ev[0], (cudaStream_t) eff_st[0]);
+            }
+
+            // Pack only chunk c=r (RS s=0 pulls c=src_r; RS s=0..N-2 overwrite all other chunks before read).
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(dev_[r]);
-                const cudaStream_t st = (cudaStream_t) streams[r];
+                const cudaStream_t st = (cudaStream_t) eff_st[r];
                 if (off > 0 || large_used_) {
                     for (int p = 0; p < N; ++p)
                         if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[p], 0);
                 }
+                if (do_prof && r == 0) {
+                    rec.ev[1] = prof_take_ev();
+                    cudaEventRecord((cudaEvent_t) rec.ev[1], st);
+                }
                 uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]);
-                for (int c = 0; c < N; ++c) {
-                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
-                    if (clen <= 0) continue;
+                const int c = r;
+                const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                if (clen > 0) {
                     const int64_t cblks = clen >> 4;
                     const unsigned blocks = (unsigned) ((cblks + 15) / 16);
                     int8_t* dq = reinterpret_cast<int8_t*>(sbase + b_off[c]);
@@ -454,6 +541,10 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                         local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr, dq, ds, cblks);
                 }
                 cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+                if (do_prof && r == 0) {
+                    rec.ev[2] = prof_take_ev();
+                    cudaEventRecord((cudaEvent_t) rec.ev[2], st);
+                }
             }
 
             // Phase 1: Ring Reduce-Scatter (N - 1 steps, pull).
@@ -464,8 +555,12 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t bo = b_off[c], cbytes = b_off[c + 1] - bo;
                     if (cbytes <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    if (do_prof && s == 0 && r == 0) {
+                        rec.ev[3] = prof_take_ev();
+                        cudaEventRecord((cudaEvent_t) rec.ev[3], st);
+                    }
                     cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_recv_[r]) + bo, dev_[r],
                                         reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
                                         (size_t) cbytes, st);
@@ -476,7 +571,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co, bo = b_off[c];
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     const int64_t cblks = clen >> 4;
                     const unsigned blocks = (unsigned) ((cblks + 15) / 16);
                     uint8_t* rbase = reinterpret_cast<uint8_t*>(large_recv_[r]) + bo;
@@ -488,6 +583,11 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
                 }
             }
+            if (do_prof) {
+                cudaSetDevice(dev_[0]);
+                rec.ev[4] = prof_take_ev();
+                cudaEventRecord((cudaEvent_t) rec.ev[4], (cudaStream_t) eff_st[0]);
+            }
 
             // Phase 2: Ring All-Gather (N - 1 steps, pull).
             for (int s = 0; s < N - 1; ++s) {
@@ -497,7 +597,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t bo = b_off[c], cbytes = b_off[c + 1] - bo;
                     if (cbytes <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
                     cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_send_[r]) + bo, dev_[r],
                                         reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
@@ -506,14 +606,19 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                 }
                 for (int r = 0; r < N; ++r) {
                     cudaSetDevice(dev_[r]);
-                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) streams[r]);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) eff_st[r]);
                 }
+            }
+            if (do_prof) {
+                cudaSetDevice(dev_[0]);
+                rec.ev[5] = prof_take_ev();
+                cudaEventRecord((cudaEvent_t) rec.ev[5], (cudaStream_t) eff_st[0]);
             }
 
             // Unpack all Q8-16 chunks into FP32 out[r] + off.
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(dev_[r]);
-                const cudaStream_t st = (cudaStream_t) streams[r];
+                const cudaStream_t st = (cudaStream_t) eff_st[r];
                 uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]);
                 for (int c = 0; c < N; ++c) {
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
@@ -525,7 +630,12 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                         reinterpret_cast<const __half*>(sbase + b_off[c] + clen), out[r] + off + co, cblks);
                 }
                 cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                if (do_prof && r == 0) {
+                    rec.ev[6] = prof_take_ev();
+                    cudaEventRecord((cudaEvent_t) rec.ev[6], st);
+                }
             }
+            if (do_prof) prof_recs_.push_back(rec);
             large_used_ = true;
             continue;
         }
@@ -538,7 +648,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
         // Pack full slice to BF16 send buffer on each rank (wait for prior large call/slice reads before overwriting).
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(dev_[r]);
-            const cudaStream_t st = (cudaStream_t) streams[r];
+            const cudaStream_t st = (cudaStream_t) eff_st[r];
             if (off > 0 || large_used_) {
                 for (int p = 0; p < N; ++p)
                     if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[p], 0);
@@ -560,7 +670,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaMemcpyPeerAsync(large_recv_[next_r] + co, dev_[next_r], large_send_[r] + co, dev_[r],
                                         (size_t) clen * sizeof(uint16_t), st);
                     cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
@@ -571,7 +681,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c_in], clen = c_off[c_in + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
                     const int64_t clen4 = clen >> 2;
                     const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
@@ -591,7 +701,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     // Ensure next_r finished Phase 1 reads/writes of large_send_[next_r] before first Phase 2 push.
                     if (s == 0) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[next_r], 0);
                     else cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
@@ -605,7 +715,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
             for (int r = 0; r < N; ++r) {
                 const int src_r = (r + N - 1) % N;
                 cudaSetDevice(dev_[r]);
-                const cudaStream_t st = (cudaStream_t) streams[r];
+                const cudaStream_t st = (cudaStream_t) eff_st[r];
                 cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
                 const int64_t len4 = len >> 2;
                 const unsigned blocks = (unsigned) ((len4 + 255) / 256);
@@ -621,7 +731,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
                     cudaMemcpyPeerAsync(large_recv_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
                                         (size_t) clen * sizeof(uint16_t), st);
@@ -632,7 +742,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     // Disjoint chunks across steps; ev_lready_ ring causality protects Phase 2 chunk reuse.
                     const int64_t clen4 = clen >> 2;
                     const unsigned blocks = (unsigned) ((clen4 + 255) / 256);
@@ -651,7 +761,7 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     const int64_t co = c_off[c], clen = c_off[c + 1] - co;
                     if (clen <= 0) continue;
                     cudaSetDevice(dev_[r]);
-                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const cudaStream_t st = (cudaStream_t) eff_st[r];
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
                     cudaMemcpyPeerAsync(large_send_[r] + co, dev_[r], large_send_[src_r] + co, dev_[src_r],
                                         (size_t) clen * sizeof(uint16_t), st);
@@ -659,14 +769,14 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                 }
                 for (int r = 0; r < N; ++r) {
                     cudaSetDevice(dev_[r]);
-                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) streams[r]);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) eff_st[r]);
                 }
             }
 
             // Unpack final BF16 slice into out[r] + off on all ranks.
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(dev_[r]);
-                const cudaStream_t st = (cudaStream_t) streams[r];
+                const cudaStream_t st = (cudaStream_t) eff_st[r];
                 const int64_t len4 = len >> 2;
                 const unsigned blocks = (unsigned) ((len4 + 255) / 256);
                 unpack_bf16_to_f32_kernel<<<blocks, 256, 0, st>>>(large_send_[r], out[r] + off, len4);
@@ -674,6 +784,12 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
             }
         }
         large_used_ = true;
+    }
+    if (ar_prio) {
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(dev_[r]);
+            cudaStreamWaitEvent((cudaStream_t) streams[r], (cudaEvent_t) ev_ldone_[r], 0);
+        }
     }
     cudaSetDevice(prev);
 }

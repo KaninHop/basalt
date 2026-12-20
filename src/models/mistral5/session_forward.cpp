@@ -57,6 +57,14 @@ bool tp_async_route() {
     return v;
 }
 
+bool tp_graph_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("MISTRAL5_TP_GRAPH");
+        return e && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 bool tp_overlap_sh() {
     static const bool v = []() {
         const char* e = std::getenv("MISTRAL5_TP_OVERLAP_SH");
@@ -85,6 +93,7 @@ enum TpPhase {
     kTpSdsaScoreTopk,
     kTpSdsaMerge,
     kTpSdsaAttendLse,
+    kTpSdsaOutGemm,
     kTpSdsaOutAr,
     kTpMoeRoute,
     kTpSharedExp,
@@ -102,6 +111,7 @@ struct TpChunkProf {
     std::vector<std::pair<int, size_t>> spans;
     size_t used = 0;
     size_t total_s = 0, total_e = 0;
+    TpArProf ar_gdp, ar_sdsa, ar_moe;
 
     cudaEvent_t take() {
         if (used >= evs.size()) {
@@ -117,6 +127,9 @@ struct TpChunkProf {
         st = s0;
         used = 0;
         spans.clear();
+        ar_gdp = TpArProf{};
+        ar_sdsa = TpArProf{};
+        ar_moe = TpArProf{};
         cudaSetDevice(dev);
         total_s = used;
         cudaEventRecord(take(), st);
@@ -134,12 +147,13 @@ struct TpChunkProf {
         cudaEventRecord(take(), st);
         spans.push_back({(int) p, s_idx});
     }
-    void finish(int rows, int64_t keys) {
+    void finish(int rows, int64_t keys, TpAllReduce* ar = nullptr) {
         if (!active) return;
         cudaSetDevice(dev);
         total_e = used;
         cudaEventRecord(take(), st);
         cudaStreamSynchronize(st);
+        if (ar) ar->flush_prof();
         float tot_ms = 0.f;
         cudaEventElapsedTime(&tot_ms, evs[total_s], evs[total_e]);
         double ms[kTpPhaseCount] = {};
@@ -150,7 +164,7 @@ struct TpChunkProf {
         }
         static const char* kNames[kTpPhaseCount] = {
             "gdp_comp", "gdp_ar", "mlp_comp", "mlp_ar",
-            "sdsa_qkv_ag", "sdsa_score_topk", "sdsa_merge", "sdsa_attend_lse", "sdsa_out_ar",
+            "sdsa_qkv_ag", "sdsa_score_topk", "sdsa_merge", "sdsa_attend_lse", "sdsa_out_gemm", "sdsa_out_ar",
             "moe_route", "shared_exp", "moe_wait_finish", "moe_ar", "head"
         };
         std::fprintf(stderr, "TP_PROF chunk rows=%d keys=%lld total=%.1fms", rows, (long long) keys, (double) tot_ms);
@@ -158,6 +172,15 @@ struct TpChunkProf {
             if (ms[i] > 0.0) std::fprintf(stderr, " | %s=%.1f", kNames[i], ms[i]);
         }
         std::fprintf(stderr, "\n");
+        if (ar_gdp.calls || ar_sdsa.calls || ar_moe.calls) {
+            std::fprintf(stderr,
+                         "TP_PROF_AR gdp(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)"
+                         " sdsa(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)"
+                         " moe(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)\n",
+                         ar_gdp.calls, ar_gdp.wait_ldone_ms, ar_gdp.pack_ms, ar_gdp.rs_wait0_ms, ar_gdp.rs_body_ms, ar_gdp.ag_body_ms, ar_gdp.unpack_ms,
+                         ar_sdsa.calls, ar_sdsa.wait_ldone_ms, ar_sdsa.pack_ms, ar_sdsa.rs_wait0_ms, ar_sdsa.rs_body_ms, ar_sdsa.ag_body_ms, ar_sdsa.unpack_ms,
+                         ar_moe.calls, ar_moe.wait_ldone_ms, ar_moe.pack_ms, ar_moe.rs_wait0_ms, ar_moe.rs_body_ms, ar_moe.ag_body_ms, ar_moe.unpack_ms);
+        }
         std::fflush(stderr);
         active = false;
     }
@@ -177,6 +200,24 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
         io[w.R + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    const int N = m_.tp_size();
+    if (N > 1 && &w == &w_ && tp_graph_enabled()) {
+        void* vst[TpAllReduce::kMaxRanks] = {stream_};
+        const bool copy_tok = m_.embedding_host();
+        const bool copy_pos = m_.tp_sdsa_sharded();
+        for (int r = 1; r < N; ++r) {
+            vst[r] = m_.tp_stream(r);
+            if (copy_tok || copy_pos) {
+                cudaSetDevice(m_.tp_dev(r));
+                TpWork& tw = m_.batch().tp_solo[r];
+                const cudaStream_t st = m_.tp_stream(r);
+                if (copy_tok) cudaMemcpyAsync(tw.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                if (copy_pos) cudaMemcpyAsync(tw.io + tw.R, io + w.R, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+            }
+        }
+        if (copy_tok || copy_pos) cudaSetDevice(m_.device());
+        m_.tp_ar()->sync_peers_to_rank0(vst);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -202,59 +243,147 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         const int N = m_.tp_size();
         if (N > 1) {
-            // Non-spinning eager TP path (never capture single-stream CUDA graph across multi-GPU events).
             const int E = g_.n_embd;
             const int slot = (int) ((stage_n_ - 1) % kStage);
             const int32_t* io_src = io_h_ + (size_t) slot * 2 * kRows;
-            if (embeds) {
-                float* dsts[TpAllReduce::kMaxRanks] = {};
-                void* vst[TpAllReduce::kMaxRanks] = {stream_};
-                replicate_streams(embeds, rows, E, w_.streams, stream_);
-                for (int r = 1; r < N; ++r) {
-                    dsts[r] = m_.batch().tp_solo[r].hn;
-                    vst[r] = m_.tp_stream(r);
-                }
-                m_.tp_ar()->broadcast(embeds, dsts, vst, (int64_t) rows * E);
-                for (int r = 1; r < N; ++r) {
-                    cudaSetDevice(m_.tp_dev(r));
-                    if (m_.tp_sdsa_sharded()) {
-                        TpWork& tw = m_.batch().tp_solo[r];
-                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+            if (!embeds && tp_graph_enabled()) {
+                const auto launch_tp_solo = [&](bool graph_wrap) {
+                    void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                    for (int r = 1; r < N; ++r) vst[r] = m_.tp_stream(r);
+                    if (graph_wrap) m_.tp_ar()->sync_rank0_to_peers(vst);
+                    embed_streams(m_.embedding(), w_.io, rows, E, w_.streams, stream_);
+                    if (m_.embedding_host()) {
+                        for (int r = 1; r < N; ++r) {
+                            cudaSetDevice(m_.tp_dev(r));
+                            TpWork& tw = m_.batch().tp_solo[r];
+                            embed_streams(m_.embedding(), tw.io, rows, E, tw.streams, m_.tp_stream(r));
+                        }
+                        cudaSetDevice(m_.device());
+                    } else {
+                        float* dsts[TpAllReduce::kMaxRanks] = {};
+                        for (int r = 1; r < N; ++r) dsts[r] = m_.batch().tp_solo[r].streams;
+                        m_.tp_ar()->broadcast(w_.streams, dsts, vst, (int64_t) rows * kStreams * E);
                     }
-                    replicate_streams(dsts[r], rows, E, m_.batch().tp_solo[r].streams, m_.tp_stream(r));
+                    body_tp(w_, rows, head, keys, true);
+                    if (graph_wrap) {
+                        m_.tp_ar()->sync_peers_to_rank0(vst);
+                        cudaSetDevice(m_.device());
+                    }
+                };
+                const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (dwm_on_ ? 1 : 0) << 16) |
+                                     ((uint64_t) head << 8) | (uint64_t) rows;
+                auto it = graphs_.find(key);
+                if (it != graphs_.end()) {
+                    ok = it->second.launch(stream_, err);
+                } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {
+                    launch_tp_solo(false);
+                } else {
+                    core::CapturedGraph gr;
+                    const auto end_active_capture = [&]() {
+                        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                        if (cudaStreamIsCapturing(stream_, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                            cudaGraph_t dropped = nullptr;
+                            cudaStreamEndCapture(stream_, &dropped);
+                            if (dropped) cudaGraphDestroy(dropped);
+                        }
+                    };
+                    m_.tp_ar()->reset_capture_steps();
+                    ok = gr.begin(stream_, err);
+                    if (ok) {
+                        try {
+                            launch_tp_solo(true);
+                        } catch (...) {
+                            end_active_capture();
+                            m_.tp_ar()->reset_capture_steps();
+                            throw;
+                        }
+                        const cudaError_t body_err = cudaGetLastError();
+                        if (body_err != cudaSuccess) {
+                            end_active_capture();
+                            err = std::string("TP capture body: ") + cudaGetErrorString(body_err);
+                            ok = false;
+                        } else {
+                            ok = gr.end(stream_, err);
+                            if (!ok) end_active_capture();
+                        }
+                    }
+                    m_.tp_ar()->reset_capture_steps();
+                    if (ok) {
+                        static bool noted = false;
+                        if (!noted) {
+                            noted = true;
+                            basalt::log::info("mistral5", "TP=%d solo decode graph captured (%zu nodes, rows=%d, keys=%lld)",
+                                              N, gr.nodes(), rows, (long long) keys);
+                        }
+                        auto inserted = graphs_.emplace(key, std::move(gr)).first;
+                        ok = inserted->second.launch(stream_, err);
+                    } else {
+                        static bool warned = false;
+                        if (!warned) {
+                            warned = true;
+                            basalt::log::warn("mistral5", "TP=%d solo decode graph capture failed (%s); falling back to eager",
+                                              N, err.c_str());
+                        }
+                        (void) cudaGetLastError();
+                        err.clear();
+                        if (gr.status() == cudaErrorMemoryAllocation) graphs_.clear();
+                        nocapture_.insert(key);
+                        launch_tp_solo(false);
+                        ok = true;
+                    }
                 }
-                cudaSetDevice(m_.device());
-            } else if (m_.embedding_host()) {
-                embed_streams(m_.embedding(), w_.io, rows, E, w_.streams, stream_);
-                for (int r = 1; r < N; ++r) {
-                    cudaSetDevice(m_.tp_dev(r));
-                    TpWork& tw = m_.batch().tp_solo[r];
-                    const cudaStream_t st = m_.tp_stream(r);
-                    cudaMemcpyAsync(tw.io, io_src, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-                    if (m_.tp_sdsa_sharded())
-                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-                    embed_streams(m_.embedding(), tw.io, rows, E, tw.streams, st);
-                }
-                cudaSetDevice(m_.device());
             } else {
-                embed_streams(m_.embedding(), w_.io, rows, E, w_.streams, stream_);
-                float* dsts[TpAllReduce::kMaxRanks] = {};
-                void* vst[TpAllReduce::kMaxRanks] = {stream_};
-                for (int r = 1; r < N; ++r) {
-                    dsts[r] = m_.batch().tp_solo[r].streams;
-                    vst[r] = m_.tp_stream(r);
-                }
-                m_.tp_ar()->broadcast(w_.streams, dsts, vst, (int64_t) rows * kStreams * E);
-                if (m_.tp_sdsa_sharded()) {
+                // Default non-spinning eager TP path (MISTRAL5_TP_GRAPH=1 enables experimental multi-GPU CUDA graphs).
+                if (embeds) {
+                    float* dsts[TpAllReduce::kMaxRanks] = {};
+                    void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                    replicate_streams(embeds, rows, E, w_.streams, stream_);
+                    for (int r = 1; r < N; ++r) {
+                        dsts[r] = m_.batch().tp_solo[r].hn;
+                        vst[r] = m_.tp_stream(r);
+                    }
+                    m_.tp_ar()->broadcast(embeds, dsts, vst, (int64_t) rows * E);
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        if (m_.tp_sdsa_sharded()) {
+                            TpWork& tw = m_.batch().tp_solo[r];
+                            cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                        }
+                        replicate_streams(dsts[r], rows, E, m_.batch().tp_solo[r].streams, m_.tp_stream(r));
+                    }
+                    cudaSetDevice(m_.device());
+                } else if (m_.embedding_host()) {
+                    embed_streams(m_.embedding(), w_.io, rows, E, w_.streams, stream_);
                     for (int r = 1; r < N; ++r) {
                         cudaSetDevice(m_.tp_dev(r));
                         TpWork& tw = m_.batch().tp_solo[r];
-                        cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                        const cudaStream_t st = m_.tp_stream(r);
+                        cudaMemcpyAsync(tw.io, io_src, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                        if (m_.tp_sdsa_sharded())
+                            cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                        embed_streams(m_.embedding(), tw.io, rows, E, tw.streams, st);
                     }
                     cudaSetDevice(m_.device());
+                } else {
+                    embed_streams(m_.embedding(), w_.io, rows, E, w_.streams, stream_);
+                    float* dsts[TpAllReduce::kMaxRanks] = {};
+                    void* vst[TpAllReduce::kMaxRanks] = {stream_};
+                    for (int r = 1; r < N; ++r) {
+                        dsts[r] = m_.batch().tp_solo[r].streams;
+                        vst[r] = m_.tp_stream(r);
+                    }
+                    m_.tp_ar()->broadcast(w_.streams, dsts, vst, (int64_t) rows * kStreams * E);
+                    if (m_.tp_sdsa_sharded()) {
+                        for (int r = 1; r < N; ++r) {
+                            cudaSetDevice(m_.tp_dev(r));
+                            TpWork& tw = m_.batch().tp_solo[r];
+                            cudaMemcpyAsync(tw.io + tw.R, io_src + w_.R, (size_t) rows * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+                        }
+                        cudaSetDevice(m_.device());
+                    }
                 }
+                body_tp(w_, rows, head, keys, true);
             }
-            body_tp(w_, rows, head, keys, true);
         } else if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
@@ -937,7 +1066,7 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
     }
 
     // Column-sharded attn_out across all ranks + ONE AllReduce.
-    const size_t tp_p_out = use_prof ? g_tp_prof.mark_start() : 0;
+    const size_t tp_p_out_g = use_prof ? g_tp_prof.mark_start() : 0;
     for (int r = 0; r < N; ++r) {
         cudaSetDevice(m_.tp_dev(r));
         const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
@@ -950,9 +1079,15 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
             bk::native_mxfp8_mmvq(sr.out.w, tw[r]->xq, tw[r]->upd, (int) sr.out.K, (int) sr.out.rows, rows, st[r]);
         }
     }
+    if (use_prof) g_tp_prof.mark_end(kTpSdsaOutGemm, tp_p_out_g);
     cudaSetDevice(m_.device());
+    const size_t tp_p_out_a = use_prof ? g_tp_prof.mark_start() : 0;
+    if (use_prof) tp_ar->set_prof(&g_tp_prof.ar_sdsa);
     tp_ar->allreduce(upd_cp, nullptr, upd_p, vst, (int64_t) rows * E);
-    if (use_prof) g_tp_prof.mark_end(kTpSdsaOutAr, tp_p_out);
+    if (use_prof) {
+        tp_ar->set_prof(nullptr);
+        g_tp_prof.mark_end(kTpSdsaOutAr, tp_p_out_a);
+    }
 }
 
 void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
@@ -1239,8 +1374,12 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             if (prof) g_tp_prof.mark_end(kTpGdpComp, p_gdp);
             cudaSetDevice(m_.device());
             const size_t p_gdpar = prof ? g_tp_prof.mark_start() : 0;
+            if (prof) tp_ar->set_prof(&g_tp_prof.ar_gdp);
             tp_ar->allreduce(upd_cp, nullptr, upd_p, vst, (int64_t) rows * E);
-            if (prof) g_tp_prof.mark_end(kTpGdpAr, p_gdpar);
+            if (prof) {
+                tp_ar->set_prof(nullptr);
+                g_tp_prof.mark_end(kTpGdpAr, p_gdpar);
+            }
             if (m_.dwm_loaded()) {
                 const DwmBlock& dw = m_.dwm_block(bi);
                 if (dw.wo_alpha != 0.0f) {
@@ -1389,8 +1528,12 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         if (prof) g_tp_prof.mark_end(kTpMoeWaitFinish, p_mf);
         const size_t p_moear = prof ? g_tp_prof.mark_start() : 0;
         const float* extra_p[TpAllReduce::kMaxRanks] = {w.routed, nullptr, nullptr, nullptr};
+        if (prof) tp_ar->set_prof(&g_tp_prof.ar_moe);
         tp_ar->allreduce(upd_cp, extra_p, upd_p, vst, (int64_t) rows * E);
-        if (prof) g_tp_prof.mark_end(kTpMoeAr, p_moear);
+        if (prof) {
+            tp_ar->set_prof(nullptr);
+            g_tp_prof.mark_end(kTpMoeAr, p_moear);
+        }
         for (int r = 0; r < N; ++r) {
             const BlockWeights& br = m_.tp_blocks(r)[bi];
             pend[r] = {upd_p[r], br.ffn.write, br.ffn.retain};
@@ -1403,7 +1546,7 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             step_r(r, {}, {}, 0);
         }
         cudaSetDevice(m_.device());
-        if (prof) g_tp_prof.finish(rows, keys);
+        if (prof) g_tp_prof.finish(rows, keys, tp_ar);
         return;
     }
 
@@ -1438,7 +1581,7 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         }
         if (prof) {
             g_tp_prof.mark_end(kTpHead, p_hd);
-            g_tp_prof.finish(rows, keys);
+            g_tp_prof.finish(rows, keys, tp_ar);
         }
         return;
     }
@@ -1465,7 +1608,7 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
     }
     if (prof) {
         g_tp_prof.mark_end(kTpHead, p_hd);
-        g_tp_prof.finish(rows, keys);
+        g_tp_prof.finish(rows, keys, tp_ar);
     }
 }
 

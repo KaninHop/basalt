@@ -10,8 +10,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::models::mistral5 {
+
+struct TpArProf {
+    double wait_ldone_ms = 0.0;
+    double pack_ms = 0.0;
+    double rs_wait0_ms = 0.0;
+    double rs_body_ms = 0.0;
+    double ag_body_ms = 0.0;
+    double unpack_ms = 0.0;
+    int calls = 0;
+};
 
 class TpAllReduce {
 public:
@@ -72,12 +83,19 @@ public:
     /// Hardware-event barriers between rank 0 and peer ranks 1..N-1 (0 spinning SMs).
     void sync_peers_to_rank0(void* const* streams);
     void sync_rank0_to_peers(void* const* streams);
+    /// Resets ping-pong slot counters before/after CUDA graph capture so captured graphs never wait on external events.
+    void reset_capture_steps() { small_step_ = 0; ag_step_ = 0; lse_step_ = 0; large_used_ = false; }
 
     int n_ranks() const { return n_ranks_; }
     int dev(int rank) const { return dev_[rank]; }
     bool active() const { return ready_; }
 
+    /// Optional async GPU-event profiling for allreduce_ring on rank 0 (zero syncs until flush_prof).
+    void set_prof(TpArProf* p) { prof_ = p; }
+    void flush_prof();
+
 private:
+    void* prof_take_ev();
     void allreduce_small(const float* const* local, const float* const* extra, float* const* out, void* const* streams, int64_t n);
     void allreduce_ring(const float* const* local, const float* const* extra, float* const* out, void* const* streams, int64_t n);
     void broadcast_small(const float* src0, float* const* dst, void* const* streams, int64_t n);
@@ -110,10 +128,22 @@ private:
     void* ev_lse_done_[kMaxRanks][2] = {};
     void* ev_p2r_[kMaxRanks] = {};
     void* ev_r2p_ = nullptr;
+    // Dedicated highest-priority streams for allreduce_ring so tiny ring kernels preempt background GEMMs.
+    void* ar_st_[kMaxRanks] = {};
+    void* ev_ar_in_[kMaxRanks] = {};
     uint64_t small_step_ = 0;
     uint64_t ag_step_ = 0;
     uint64_t lse_step_ = 0;
     bool large_used_ = false;
+
+    struct ProfRec {
+        TpArProf* bucket = nullptr;
+        void* ev[7] = {};
+    };
+    TpArProf* prof_ = nullptr;
+    std::vector<ProfRec> prof_recs_;
+    std::vector<void*> prof_evs_;
+    size_t prof_ev_used_ = 0;
 };
 
 }  // namespace basalt::models::mistral5
