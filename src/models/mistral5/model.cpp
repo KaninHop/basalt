@@ -897,35 +897,35 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
     const uint64_t local_ctx = tp_sdsa_sharded_ ? (uint64_t) ((want + tp_size_ - 1) / tp_size_) : (uint64_t) want;
-    double kv_mult = 1.0;
+    kv_mult_ = 1.0;
     if (tp_sdsa_sharded_ && slots_ > 1) {
-        kv_mult = 1.6;   // fits ~655k concurrent tokens across 4x16GB while preserving 512/512 VRAM expert homes
+        kv_mult_ = 3.0;   // fits ~1.23M concurrent tokens (3x400k) in VRAM across 4x16GB
         if (const char* env = std::getenv("MISTRAL5_TP_KV_POOL_MULT")) {
             const double v = std::atof(env);
-            if (v >= 1.0) kv_mult = v;
+            if (v >= 1.0) kv_mult_ = v;
         }
-        kv_mult = std::clamp(kv_mult, 1.0, (double) slots_);
+        kv_mult_ = std::clamp(kv_mult_, 1.0, (double) slots_);
     }
     const uint64_t base_r0_cells = tp_sdsa_sharded_
                                        ? (sdsa_cell_bytes(g, kv_) * local_ctx + (mtp_ ? mtp_cell_bytes(g, kv_) * (uint64_t) want : 0))
                                        : (cell_bytes(g, kv_, mtp_) * (uint64_t) want);
     const uint64_t cells = base_r0_cells + (uint64_t) slots_ * (4ull << 20);
-    const uint64_t pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult) + (uint64_t) slots_ * (4ull << 20);
-    kv_pool_.pool.set_budget(pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
+    const uint64_t pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
+    kv_pool_.pool.set_budget(pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_));
     if (tp_sdsa_sharded_) {
-        const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult) + (uint64_t) slots_ * (4ull << 20);
+        const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
         for (int r = 1; r < tp_size_; ++r) tp_kv_pool_[r].pool.set_budget(peer_cells);
         basalt::log::info("basalt mistral5",
                           "Split-KV: %d ranks, local_ctx=%llu, kv_mult=%.2fx, peer KV pool=%.0f MiB each (rank 0 cells=%.0f MiB)",
-                          tp_size_, (unsigned long long) local_ctx, kv_mult, (double) peer_cells / 1048576.0,
+                          tp_size_, (unsigned long long) local_ctx, kv_mult_, (double) peer_cells / 1048576.0,
                           (double) pool_cells / 1048576.0);
     }
-    const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
+    const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_, tp_size_), slots_, req.diag_tier_frozen) +
                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) pool_cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, tp_size_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -1003,8 +1003,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         int tp_peer_extra_mib = 180 + 50 * slots_;
         if (tp_sdsa_sharded_) {
             const uint64_t local_ctx = (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_);
-            const uint64_t peer_cells = sdsa_cell_bytes(g, kv_) * local_ctx + (uint64_t) slots_ * (4ull << 20);
-            tp_peer_extra_mib += (int) ((peer_cells + (110ull << 20)) >> 20);
+            const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult_) +
+                                        (uint64_t) slots_ * (4ull << 20);
+            tp_peer_extra_mib = 35 * slots_ + (int) (peer_cells >> 20);
         }
         if (s.peer_reserves_mib.size() < req.gpus.cards.size() - 1)
             s.peer_reserves_mib.resize(req.gpus.cards.size() - 1, std::max(req.peer_reserve_mib, 0));
@@ -1077,12 +1078,13 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
                                            ? (sdsa_cell_bytes(g, kv_) * (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_) +
                                               (mtp_ ? mtp_cell_bytes(g, kv_) * (uint64_t) ctx_ : 0))
                                            : (cell_bytes(g, kv_, mtp_) * (uint64_t) ctx_);
-        const uint64_t base_kv_budget = base_r0_cells + (uint64_t) slots_ * (4ull << 20) + (uint64_t) slots_ * slot_bytes(g, mtp_);
-        const uint64_t all_slots_need = base_kv_budget + batch_bytes(g, batch_rows_, ctx_) + kModuleRoom;
+        const uint64_t r0_pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
+        const uint64_t r0_kv_budget = r0_pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_);
+        const uint64_t all_slots_need = r0_kv_budget + batch_bytes(g, batch_rows_, ctx_) + kModuleRoom;
         res.homes = all_slots_need + transient_room;
         basalt::log::info("basalt mistral5",
                           "TP=%d homes reserve: %.0f MiB (KV %.0f + scratch %.0f + modules %.0f + prompt/vision %.0f)",
-                          tp_size_, (double) res.homes / kMiB, (double) base_kv_budget / kMiB,
+                          tp_size_, (double) res.homes / kMiB, (double) r0_kv_budget / kMiB,
                           (double) batch_bytes(g, batch_rows_, ctx_) / kMiB, (double) kModuleRoom / kMiB,
                           (double) transient_room / kMiB);
     } else {

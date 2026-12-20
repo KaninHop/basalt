@@ -100,7 +100,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
-KvFmt mtp_format(KvFmt kv) { return (kv == KvFmt::Nvfp4 || kv == KvFmt::Fp8K4V) ? kv : KvFmt::Bf16; }
+KvFmt mtp_format(KvFmt kv) { return (kv == KvFmt::Nvfp4 || kv == KvFmt::Fp8K4V) ? KvFmt::Nvfp4 : KvFmt::Bf16; }
 
 std::vector<uint64_t> sdsa_cell_sizes(const Geometry& g, KvFmt kv) {
     std::vector<uint64_t> per;
@@ -129,12 +129,14 @@ struct Own {
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, A&& a) {
-    const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+void lay_own(Own& o, const Geometry& g, int tp_size, A&& a) {
+    GdpShape gs = g.gdp;
+    if (tp_size > 1) gs.heads /= tp_size;
+    const int64_t E = g.n_embd, cc = gs.conv_cols(), ab = (int64_t) gs.heads * (1 + gs.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
-    const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
-    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
+    const int64_t sf = (int64_t) gs.heads * kGdpV * kGdpK;
+    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (gs.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
     o.tap = f(kRows * E), o.h_last = f(E);
@@ -170,10 +172,10 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, int tp_size = 1) {
     Bump b;
     Own o;
-    lay_own(o, g, b);
+    lay_own(o, g, tp_size, b);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -221,8 +223,8 @@ uint64_t mtp_cell_bytes(const Geometry& g, KvFmt kv) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp) {
-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, int tp_size) {
+    return fixed_bytes(g, mtp, tp_size) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -609,11 +611,11 @@ bool Session::init(std::string& err) {
         if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], mtp_format(m_.kv_fmt()), cs_};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, m_.tp_size()), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, b);
+    lay_own(o, g_, m_.tp_size(), b);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;

@@ -243,6 +243,7 @@ private:
     bool tp_head_sharded_ = false;
     bool tp_sdsa_sharded_ = false;
     bool tp_peer_ep_no_stage_ = false;
+    double kv_mult_ = 1.0;
     bool tp_keep_homes() const;
     mutable core::SharedKvPool tp_kv_pool_[TpAllReduce::kMaxRanks];
     std::vector<void*> tp_dev_bufs_[TpAllReduce::kMaxRanks];
@@ -262,7 +263,7 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t sdsa_cell_bytes(const Geometry& g, KvFmt kv);
 uint64_t mtp_cell_bytes(const Geometry& g, KvFmt kv);
-uint64_t slot_bytes(const Geometry& g, bool mtp);
+uint64_t slot_bytes(const Geometry& g, bool mtp, int tp_size = 1);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
 
