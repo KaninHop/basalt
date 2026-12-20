@@ -518,8 +518,9 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         row_kv_stride_ = kBatchCap;
         batch_dwm_any_ = false;
         batch_dwm_all_ = false;
+        Work& w0 = prompt_->work();
         for (const LaneJob& job : jobs) {
-            Work& w = job.ctx.prompt->work();
+            const float* job_hn = job.ctx.prompt->work().hn;
             if (m_.mtp()) {
                 for (size_t i = 0; i < job.segs.size(); ++i) {
                     const Seg& sg = job.segs[i];
@@ -529,9 +530,9 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                         if (!sg.s->mtp_history(sg.s->w_, sg.pos - 1, 1, tk, sg.s->ds_.w.hn, err))
                             return {model::Status::Error, "mistral5: " + err};
                     }
-                    if (sg.rows > 1 && !sg.s->mtp_history(w, sg.pos, sg.rows - 1, tk + 1, w.hn + (size_t) sg.row0 * E, err))
+                    if (sg.rows > 1 && !sg.s->mtp_history(w0, sg.pos, sg.rows - 1, tk + 1, job_hn + (size_t) sg.row0 * E, err))
                         return {model::Status::Error, "mistral5: " + err};
-                    cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                    cudaMemcpyAsync(sg.s->h_last_, job_hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
                                     cudaMemcpyDeviceToDevice, stream_);
                     sg.s->mtp_next_ = sg.pos + sg.rows - 1;
                 }
