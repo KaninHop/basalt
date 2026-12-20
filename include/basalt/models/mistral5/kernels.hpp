@@ -58,6 +58,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
                     void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
+/// In-place output-space orthogonal projection over [rows][width] FP32 rows:
+///   y[r] -= alpha * ((v1 . y[r]) * v1 + (v2 ? (v2 . y[r]) * v2 : 0))
+/// When `row_mask` is non-null, row `r` is left untouched if `row_mask[r] == 0`.
+/// `v1` and `v2` (if non-null) are orthonormal unit vectors of length `width` (a multiple of 4).
+void dwm_project_rows(float* y, int rows, int width, const float* v1, const float* v2, float alpha,
+                      const uint8_t* row_mask, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

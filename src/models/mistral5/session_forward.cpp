@@ -259,7 +259,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (dwm_on_ ? 1 : 0) << 16) |
+                                 ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -575,6 +576,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
+    const auto apply_dwm = [&](float* buf, const DwmBlock& dw, float alpha, bool rank2) {
+        if (!m_.dwm_loaded() || alpha == 0.0f) return;
+        const uint8_t* mask = nullptr;
+        if (!segs_.empty()) {
+            if (!batch_dwm_any_) return;
+            mask = batch_dwm_all_ ? nullptr : m_.batch().row_dwm[0];
+        } else if (!dwm_on_) {
+            return;
+        }
+        dwm_project_rows(buf, rows, E, m_.dwm_vec(0, dw.r1_idx),
+                         rank2 ? m_.dwm_vec(0, dw.r2_idx) : nullptr, alpha, mask, stream_);
+    };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
@@ -618,16 +631,28 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (m_.dwm_loaded()) {
+            const DwmBlock& dw = m_.dwm_block(bi);
+            apply_dwm(w.upd, dw, dw.wo_alpha, true);
+        }
         if (scan_fork_ >= 0) experts_beside(w, rows);   // a mixer that did not start them
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         if (!fork) cudaStreamWaitEvent(stream_, join_ev_, 0);   // a prompt chunk's routed experts: the shared expert reuses their hidden planes
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        if (m_.dwm_loaded()) {
+            const DwmBlock& dw = m_.dwm_block(bi);
+            apply_dwm(w.upd, dw, dw.sh_alpha, false);
+        }
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (m_.dwm_loaded()) {
+            const DwmBlock& dw = m_.dwm_block(bi);
+            apply_dwm(w.routed, dw, dw.routed_alpha, false);
+        }
         // routed is read by the next block's first step (or the closing commit step) before that block forks its experts, which
         // is what lets the experts' hidden planes lie over it
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
@@ -938,6 +963,18 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
         stream_step(streams_of(r), pend[r].u, nullptr, pend[r].write, pend[r].retain, g_.max_forget, rd, n, eps, rows, E, st[r]);
         pend[r] = {};
     };
+    const auto apply_dwm_tp = [&](int r, float* buf, const DwmBlock& dw, float alpha, bool rank2) {
+        if (!m_.dwm_loaded() || alpha == 0.0f) return;
+        const uint8_t* mask = nullptr;
+        if (batch) {
+            if (!batch_dwm_any_) return;
+            mask = batch_dwm_all_ ? nullptr : bs.row_dwm[r];
+        } else if (!dwm_on_) {
+            return;
+        }
+        dwm_project_rows(buf, rows, E, m_.dwm_vec(r, dw.r1_idx),
+                         rank2 ? m_.dwm_vec(r, dw.r2_idx) : nullptr, alpha, mask, st[r]);
+    };
     const auto run_tp_dense = [&](int r, const Mx8& up, const Mx8& down, const float* x, float* y) {
         if (chunk) {
             prompt_->tp_mlp(r, up, down, x, rows, y, st[r]);
@@ -1099,6 +1136,16 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
             const size_t p_gdpar = prof ? g_tp_prof.mark_start() : 0;
             m_.tp_ar()->allreduce(upd_cp, nullptr, upd_p, vst, (int64_t) rows * E);
             if (prof) g_tp_prof.mark_end(kTpGdpAr, p_gdpar);
+            if (m_.dwm_loaded()) {
+                const DwmBlock& dw = m_.dwm_block(bi);
+                if (dw.wo_alpha != 0.0f) {
+                    for (int r = 0; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        apply_dwm_tp(r, upd_p[r], dw, dw.wo_alpha, true);
+                    }
+                    cudaSetDevice(m_.device());
+                }
+            }
             for (int r = 0; r < N; ++r) {
                 const BlockWeights& br = m_.tp_blocks(r)[bi];
                 pend[r] = {upd_p[r], br.attn.write, br.attn.retain};
@@ -1138,6 +1185,16 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
                 }
             }
             sdsa_tp(w, (int) bi, b0.state, rows, keys, chunk, batch);
+            if (m_.dwm_loaded()) {
+                const DwmBlock& dw = m_.dwm_block(bi);
+                if (dw.wo_alpha != 0.0f) {
+                    for (int r = 0; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        apply_dwm_tp(r, upd_p[r], dw, dw.wo_alpha, true);
+                    }
+                    cudaSetDevice(m_.device());
+                }
+            }
             for (int r = 0; r < N; ++r) {
                 const BlockWeights& br = m_.tp_blocks(r)[bi];
                 pend[r] = {upd_p[r], br.attn.write, br.attn.retain};
@@ -1169,6 +1226,10 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
             }
             cudaSetDevice(m_.device());
             sdsa(w, b0.sdsa, caches_[(size_t) b0.state], w.xa, rows, pos, keys, w.upd, xq0 != nullptr, b0.state);
+            if (m_.dwm_loaded()) {
+                const DwmBlock& dw = m_.dwm_block(bi);
+                apply_dwm_tp(0, w.upd, dw, dw.wo_alpha, true);
+            }
             if (scan_fork_ >= 0) experts_beside(w, rows);
             m_.tp_ar()->broadcast(w.upd, upd_p, vst, (int64_t) rows * E);
             for (int r = 0; r < N; ++r) {
@@ -1198,6 +1259,10 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
             } else {
                 run_tp_dense(r, br.moe.sh_up, br.moe.sh_down, tw[r]->xf, tw[r]->upd);
             }
+            if (m_.dwm_loaded()) {
+                const DwmBlock& dw = m_.dwm_block(bi);
+                apply_dwm_tp(r, upd_p[r], dw, dw.sh_alpha, false);
+            }
         }
         if (prof) g_tp_prof.mark_end(kTpSharedExp, p_sh);
         cudaSetDevice(m_.device());
@@ -1206,6 +1271,10 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
         const BlockWeights* nb = bi + 1 < blocks0.size() ? &blocks0[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b0.moe, rows, true, w.routed, warm);
+        if (m_.dwm_loaded()) {
+            const DwmBlock& dw = m_.dwm_block(bi);
+            apply_dwm_tp(0, w.routed, dw, dw.routed_alpha, false);
+        }
         if (prof) g_tp_prof.mark_end(kTpMoeWaitFinish, p_mf);
         const size_t p_moear = prof ? g_tp_prof.mark_start() : 0;
         const float* extra_p[TpAllReduce::kMaxRanks] = {w.routed, nullptr, nullptr, nullptr};

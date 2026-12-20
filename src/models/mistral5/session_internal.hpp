@@ -189,6 +189,8 @@ struct BatchScratch {
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
+    uint8_t* row_dwm[TpAllReduce::kMaxRanks] = {};   // device [kBatchCap]: 0=Base, 1=DWM active per row (mixed batches)
+    uint8_t* row_dwm_h = nullptr;                    // pinned portable [kStage * kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
@@ -210,6 +212,7 @@ public:
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    void set_control_vector(bool on) override { dwm_on_ = on; }
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -417,6 +420,9 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool dwm_on_ = false;
+    bool batch_dwm_any_ = false;
+    bool batch_dwm_all_ = false;
 };
 
 }  // namespace basalt::models::mistral5

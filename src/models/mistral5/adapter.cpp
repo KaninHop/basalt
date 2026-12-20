@@ -74,11 +74,17 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"nvfp4"}, {"fp8k4v"}}; }
-    // --draft-vocab: the MTP head's tokens
+    // --draft-vocab: the MTP head's tokens; --dwm-bank: dynamic output-space DWM projection bank
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::draft_vocab) return false;
-        draft_vocab_file() = value.text;
-        return true;
+        if (row.id == model::Flag::draft_vocab) {
+            draft_vocab_file() = value.text;
+            return true;
+        }
+        if (row.id == model::Flag::dwm_bank) {
+            dwm_bank_file() = value.text;
+            return true;
+        }
+        return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;

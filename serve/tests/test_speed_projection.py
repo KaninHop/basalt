@@ -69,5 +69,48 @@ class Http(unittest.TestCase):
                 self.assertNotIn("cvec=", self.sent(**extra))
 
 
+class DwmAlias(unittest.TestCase):
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = MockEngine(tok, "ok", max_context=4096)
+        self.engine.dwm_bank = "/models/test.dwm"
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), model_name="Nano")
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def test_models_lists_both_and_retrieve_works(self):
+        with urllib.request.urlopen(self.base + "/v1/models", timeout=30) as r:
+            ids = [m["id"] for m in json.loads(r.read())["data"]]
+        self.assertEqual(ids, ["Nano", "Nano-Derisked"])
+        with urllib.request.urlopen(self.base + "/v1/models/Nano-Derisked", timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read())["id"], "Nano-Derisked")
+
+    def test_routing_sets_cvec_and_model_name(self):
+        for model, want_cvec in (("Nano", " cvec=0"), ("Nano-Derisked", " cvec=1")):
+            self.engine.requests.clear()
+            body = {"model": model, "max_tokens": 4, "temperature": 0, "messages": [{"role": "user", "content": "hi"}]}
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            self.assertEqual(resp["model"], model)
+            self.assertIn(want_cvec, ProcessEngine.sampling_keys(self.engine.requests[0][1]))
+
+    def test_explicit_derisked_flag_overrides_alias(self):
+        self.engine.requests.clear()
+        body = {"model": "Nano", "derisked": True, "max_tokens": 4, "temperature": 0,
+                "messages": [{"role": "user", "content": "hi"}]}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(r.status, 200)
+        self.assertIn(" cvec=1", ProcessEngine.sampling_keys(self.engine.requests[0][1]))
+
+
 if __name__ == "__main__":
     unittest.main()

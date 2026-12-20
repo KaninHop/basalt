@@ -266,6 +266,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
+        self.dwm_bank = flag_value(args, "--dwm-bank") or ""
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
 
@@ -795,8 +796,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
-        on = sampling.get("experimental_speed_projection")
+        """`cvec=0|1` key for the DWM / speed-projection control vector (ignored by engines without one)."""
+        on = sampling.get("derisked")
+        if not isinstance(on, bool):
+            on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _silent(self, what: str, run: EngineRun) -> EngineSilent:

@@ -49,6 +49,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    batch_dwm_any_ = false;
+    batch_dwm_all_ = (v.n > 0);
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -56,8 +58,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
+        batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
+        batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
     }
     key.push_back(any_head_ ? 1u : 0u);
+    key.push_back(batch_dwm_any_ ? (batch_dwm_all_ ? 1u : 2u) : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -65,6 +70,22 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (m_.dwm_loaded() && batch_dwm_any_ && !batch_dwm_all_) {
+        uint8_t* dh = b.row_dwm_h + (size_t) slot * kBatchCap;
+        std::fill(dh, dh + v.w.rows, (uint8_t) 0);
+        for (const Seg& sg : segs_) {
+            const uint8_t on = sg.s->dwm_on_ ? 1u : 0u;
+            std::fill(dh + sg.row0, dh + sg.row0 + sg.rows, on);
+        }
+        cudaMemcpyAsync(b.row_dwm[0], dh, (size_t) v.w.rows, cudaMemcpyHostToDevice, stream_);
+        if (m_.tp_size() > 1) {
+            for (int r = 1; r < m_.tp_size(); ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                cudaMemcpyAsync(b.row_dwm[r], dh, (size_t) v.w.rows, cudaMemcpyHostToDevice, m_.tp_stream(r));
+            }
+            cudaSetDevice(m_.device());
+        }
+    }
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
     return check(err);
@@ -273,6 +294,8 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         for (const Seg& sg : segs_) sg.s->stale_ = false;
     segs_.clear();
     any_head_ = false;
+    batch_dwm_any_ = false;
+    batch_dwm_all_ = false;
     return ok;
 }
 

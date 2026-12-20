@@ -783,7 +783,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
-                self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
+                dwm_alias = getattr(self.svc, "dwm_alias", None)
+                if dwm_alias and requested == dwm_alias:
+                    self.svc.request_ctx.model = dwm_alias
+                    if "derisked" not in req and "experimental_speed_projection" not in req:
+                        req["derisked"] = True
+                else:
+                    self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     if path == "/v1/responses":

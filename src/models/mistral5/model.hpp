@@ -70,6 +70,11 @@ struct BlockWeights {
     Mx8 up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
+/// Per-block DWM output-space orthogonal projection specification (loaded from --dwm-bank).
+struct DwmBlock {
+    float wo_alpha = 0.0f, sh_alpha = 0.0f, routed_alpha = 0.0f;
+    int r1_idx = -1, r2_idx = -1;
+};
 /// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
 /// routed and shared experts, and its final norm before the model's head.
 struct MtpWeights {
@@ -156,6 +161,13 @@ public:
     int tp_dev(int r) const { return tp_dev_[r]; }
     bool tp_head_sharded() const { return tp_head_sharded_; }
     bool tp_sdsa_sharded() const { return tp_sdsa_sharded_; }
+    bool dwm_loaded() const { return dwm_n_vecs_ > 0; }
+    const DwmBlock& dwm_block(size_t bi) const { return dwm_blocks_[bi]; }
+    const float* dwm_vec(int rank, int idx) const {
+        return (idx >= 0 && idx < dwm_n_vecs_ && dwm_vecs_[rank])
+                   ? dwm_vecs_[rank] + (size_t) idx * pack_.geo.n_embd
+                   : nullptr;
+    }
     int64_t tp_local_ctx() const { return tp_sdsa_sharded_ ? (ctx_ + tp_size_ - 1) / tp_size_ : ctx_; }
     core::SharedKvPool& tp_kv_pool(int r) const { return r == 0 ? kv_pool_ : tp_kv_pool_[r]; }
     const std::vector<BlockWeights>& tp_blocks(int r) const { return r == 0 ? blocks_ : tp_blocks_[r]; }
@@ -197,6 +209,7 @@ private:
     bool moe_tp_n(const std::string& b, int layer, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
                   std::vector<ColShard>& shards, std::string& err);
     bool draft_vocab(std::string& err);
+    bool load_dwm_bank(std::string& err);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
@@ -253,10 +266,15 @@ private:
     float* tp_output_norm_[TpAllReduce::kMaxRanks] = {};
     cudaStream_t tp_streams_[TpAllReduce::kMaxRanks] = {};
     std::unique_ptr<TpAllReduce> tp_ar_;
+    std::vector<DwmBlock> dwm_blocks_;
+    float* dwm_vecs_[TpAllReduce::kMaxRanks] = {};
+    int dwm_n_vecs_ = 0;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --dwm-bank FILE (compact DWM direction bank for dynamic output-space projection), set while the flags are read.
+std::string& dwm_bank_file();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

@@ -978,6 +978,84 @@ void test_head_screen() {
 }
 
 
+void test_dwm_project() {
+    const int R = 6, W = 3072;
+    auto y0 = rnd((size_t) R * W, -2.0f, 2.0f, 701);
+    auto v1_raw = rnd(W, -1.0f, 1.0f, 702);
+    auto v2_raw = rnd(W, -1.0f, 1.0f, 703);
+    double n1 = 0.0;
+    for (int i = 0; i < W; ++i) n1 += (double) v1_raw[i] * v1_raw[i];
+    n1 = std::sqrt(n1);
+    std::vector<float> v1(W);
+    for (int i = 0; i < W; ++i) v1[i] = (float) ((double) v1_raw[i] / n1);
+    double dot12 = 0.0;
+    for (int i = 0; i < W; ++i) dot12 += (double) v1[i] * v2_raw[i];
+    double n2 = 0.0;
+    std::vector<double> v2d(W);
+    for (int i = 0; i < W; ++i) {
+        v2d[i] = (double) v2_raw[i] - dot12 * (double) v1[i];
+        n2 += v2d[i] * v2d[i];
+    }
+    n2 = std::sqrt(n2);
+    std::vector<float> v2(W);
+    for (int i = 0; i < W; ++i) v2[i] = (float) (v2d[i] / n2);
+    std::vector<uint8_t> mask = {0, 1, 0, 1, 1, 0};
+    float *d_v1 = dev(v1), *d_v2 = dev(v2);
+    uint8_t* d_mask = dev(mask);
+
+    // Rank-1, unmasked
+    {
+        const float alpha = 1.20f;
+        float* d_y = dev(y0);
+        dwm_project_rows(d_y, R, W, d_v1, nullptr, alpha, nullptr, nullptr);
+        auto got = host(d_y, y0.size());
+        double max_err = 0.0;
+        for (int r = 0; r < R; ++r) {
+            double d = 0.0;
+            for (int i = 0; i < W; ++i) d += (double) y0[(size_t) r * W + i] * (double) v1[i];
+            for (int i = 0; i < W; ++i) {
+                double ref = (double) y0[(size_t) r * W + i] - alpha * d * (double) v1[i];
+                max_err = std::max(max_err, std::fabs((double) got[(size_t) r * W + i] - ref));
+            }
+        }
+        std::printf("dwm_project_rows rank-1 max_err=%.3e\n", max_err);
+        expect(max_err < 1e-5, "dwm_project_rows rank-1 parity");
+        cudaFree(d_y);
+    }
+    // Rank-2, mixed row_mask
+    {
+        const float alpha = 1.00f;
+        float* d_y = dev(y0);
+        dwm_project_rows(d_y, R, W, d_v1, d_v2, alpha, d_mask, nullptr);
+        auto got = host(d_y, y0.size());
+        double max_err = 0.0;
+        bool masked_exact = true;
+        for (int r = 0; r < R; ++r) {
+            if (!mask[(size_t) r]) {
+                if (std::memcmp(got.data() + (size_t) r * W, y0.data() + (size_t) r * W, (size_t) W * 4) != 0)
+                    masked_exact = false;
+                continue;
+            }
+            double d1 = 0.0, d2 = 0.0;
+            for (int i = 0; i < W; ++i) {
+                d1 += (double) y0[(size_t) r * W + i] * (double) v1[i];
+                d2 += (double) y0[(size_t) r * W + i] * (double) v2[i];
+            }
+            for (int i = 0; i < W; ++i) {
+                double ref = (double) y0[(size_t) r * W + i] - alpha * (d1 * (double) v1[i] + d2 * (double) v2[i]);
+                max_err = std::max(max_err, std::fabs((double) got[(size_t) r * W + i] - ref));
+            }
+        }
+        std::printf("dwm_project_rows rank-2 masked max_err=%.3e exact_zero=%s\n", max_err, masked_exact ? "yes" : "NO");
+        expect(masked_exact, "dwm_project_rows masked rows bit-identical");
+        expect(max_err < 1e-5, "dwm_project_rows rank-2 parity");
+        cudaFree(d_y);
+    }
+    cudaFree(d_v1);
+    cudaFree(d_v2);
+    cudaFree(d_mask);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -991,6 +1069,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual();
+        test_dwm_project();
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

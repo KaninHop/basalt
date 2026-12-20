@@ -331,6 +331,7 @@ BatchScratch::~BatchScratch() {
         tp_work_free(tp_batch[r]);
         if (tp_gseg[r]) cudaFree(tp_gseg[r]);
         if (tp_logits[r]) cudaFree(tp_logits[r]);
+        if (row_dwm[r]) cudaFree(row_dwm[r]);
         if (tp_gseg_h[r]) cudaFreeHost(tp_gseg_h[r]);
         if (tp_row_kv_h[r]) cudaFreeHost(tp_row_kv_h[r]);
         for (void* p : tp_sdsa[r].bufs) cudaFree(p);
@@ -338,6 +339,7 @@ BatchScratch::~BatchScratch() {
         tp_sdsa[r] = TpSdsaWork{};
         tp_gseg[r] = nullptr;
         tp_logits[r] = nullptr;
+        row_dwm[r] = nullptr;
         tp_gseg_h[r] = nullptr;
         tp_row_kv_h[r] = nullptr;
     }
@@ -369,6 +371,8 @@ BatchScratch::~BatchScratch() {
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (row_dwm[0]) cudaFree(row_dwm[0]);
+    if (row_dwm_h) cudaFreeHost(row_dwm_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
@@ -498,6 +502,25 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         b.dr.io_h = nullptr;
         err = "cannot pin the batched drafter's staging";
         return false;
+    }
+    if (cudaMalloc(&b.row_dwm[0], (size_t) kBatchCap) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_dwm_h, (size_t) kStage * kBatchCap, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot allocate the batch DWM row mask";
+        return false;
+    }
+    if (tp_size > 1) {
+        const int prev = b.tp_dev[0];
+        for (int r = 1; r < tp_size; ++r) {
+            cudaSetDevice(b.tp_dev[r]);
+            if (cudaMalloc(&b.row_dwm[r], (size_t) kBatchCap) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                err = "cannot allocate the batch DWM row mask on GPU " + std::to_string(b.tp_dev[r]);
+                return false;
+            }
+        }
+        cudaSetDevice(prev);
     }
     return true;
 }

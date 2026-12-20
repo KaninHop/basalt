@@ -608,6 +608,10 @@ def checked_sampling(req: dict) -> None:
     sf_mode = req.get("script_filter")
     if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk", "ban-latin"):
         raise ValueError(f"script_filter: expected 'off', 'auto', 'ban-cjk' or 'ban-latin', not {sf_mode!r}")
+    for bkey in ("derisked", "experimental_speed_projection"):
+        bv = req.get(bkey)
+        if bv is not None and not isinstance(bv, bool):
+            raise ValueError(f"{bkey}: expected true or false, not {bv!r}")
     m = req.get("mirostat")
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
@@ -644,7 +648,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "derisked"):
             if not isinstance(value, bool):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")

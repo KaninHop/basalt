@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -93,10 +94,18 @@ Mistral5Model::~Mistral5Model() {
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (int r = 1; r < tp_size_; ++r) {
         cudaSetDevice(tp_dev_[r]);
+        if (dwm_vecs_[r]) {
+            cudaFree(dwm_vecs_[r]);
+            dwm_vecs_[r] = nullptr;
+        }
         for (void* p : tp_dev_bufs_[r]) cudaFree(p);
         tp_dev_bufs_[r].clear();
     }
     if (tp_size_ > 1) cudaSetDevice(device_);
+    if (dwm_vecs_[0]) {
+        cudaFree(dwm_vecs_[0]);
+        dwm_vecs_[0] = nullptr;
+    }
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -109,6 +118,132 @@ bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(
 std::string& draft_vocab_file() {
     static std::string path;
     return path;
+}
+
+std::string& dwm_bank_file() {
+    static std::string path;
+    return path;
+}
+
+bool Mistral5Model::load_dwm_bank(std::string& err) {
+    dwm_blocks_.assign(blocks_.size(), DwmBlock{});
+    std::string path = dwm_bank_file();
+    if (path.empty()) {
+        if (const char* e = std::getenv("MISTRAL5_DWM_BANK"); e && *e) path = e;
+    }
+    if (path.empty()) return true;
+
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        err = "cannot open --dwm-bank " + path;
+        return false;
+    }
+    const std::streamsize fsize = in.tellg();
+    if (fsize < 24) {
+        err = "--dwm-bank " + path + ": file too small";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+
+    char magic[8] = {};
+    uint32_t hdr[4] = {};
+    if (!in.read(magic, 8) || !in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+        err = "--dwm-bank " + path + ": failed to read header";
+        return false;
+    }
+    if (std::memcmp(magic, "M5DWM001", 8) != 0) {
+        err = "--dwm-bank " + path + ": bad magic (expected M5DWM001)";
+        return false;
+    }
+    const uint32_t version = hdr[0], n_embd = hdr[1], n_blocks = hdr[2], n_vecs = hdr[3];
+    if (version != 1) {
+        err = "--dwm-bank " + path + ": unsupported version " + std::to_string(version);
+        return false;
+    }
+    if ((int) n_embd != pack_.geo.n_embd) {
+        err = "--dwm-bank " + path + ": n_embd mismatch (" + std::to_string(n_embd) + " vs " +
+              std::to_string(pack_.geo.n_embd) + ")";
+        return false;
+    }
+    int mixer_count = 0;
+    for (const BlockWeights& bw : blocks_) {
+        if (bw.b.kind == Kind::Gdp || bw.b.kind == Kind::Sdsa) ++mixer_count;
+    }
+    if ((int) n_blocks != mixer_count) {
+        err = "--dwm-bank " + path + ": n_blocks mismatch (" + std::to_string(n_blocks) + " vs " +
+              std::to_string(mixer_count) + " mixer blocks)";
+        return false;
+    }
+    if (n_vecs == 0) {
+        err = "--dwm-bank " + path + ": n_vecs is 0";
+        return false;
+    }
+    const uint64_t expected_bytes = 24ull + (uint64_t) n_blocks * 20ull + (uint64_t) n_vecs * (uint64_t) n_embd * 4ull;
+    if ((uint64_t) fsize != expected_bytes) {
+        err = "--dwm-bank " + path + ": size mismatch (" + std::to_string((uint64_t) fsize) + " vs expected " +
+              std::to_string(expected_bytes) + ")";
+        return false;
+    }
+
+    struct RawBlock {
+        float wo_alpha, sh_alpha, routed_alpha;
+        int32_t r1_idx, r2_idx;
+    };
+    static_assert(sizeof(RawBlock) == 20, "RawBlock must be 20 bytes");
+    std::vector<RawBlock> raw_blocks(n_blocks);
+    std::vector<float> vecs((size_t) n_vecs * (size_t) n_embd);
+    if (!in.read(reinterpret_cast<char*>(raw_blocks.data()), (std::streamsize) (n_blocks * sizeof(RawBlock))) ||
+        !in.read(reinterpret_cast<char*>(vecs.data()), (std::streamsize) (vecs.size() * sizeof(float)))) {
+        err = "--dwm-bank " + path + ": failed to read payload";
+        return false;
+    }
+
+    int mixer_idx = 0;
+    int wo_r1 = 0, wo_r2 = 0, sh_cnt = 0, rt_cnt = 0;
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        const BlockWeights& bw = blocks_[bi];
+        if (bw.b.kind != Kind::Gdp && bw.b.kind != Kind::Sdsa) continue;
+        const RawBlock& rb = raw_blocks[(size_t) mixer_idx++];
+        if (rb.r1_idx < -1 || rb.r1_idx >= (int32_t) n_vecs || rb.r2_idx < -1 || rb.r2_idx >= (int32_t) n_vecs) {
+            err = "--dwm-bank " + path + ": vector index out of range at block " + std::to_string(mixer_idx - 1);
+            return false;
+        }
+        if ((rb.wo_alpha != 0.0f || rb.sh_alpha != 0.0f || rb.routed_alpha != 0.0f) && rb.r1_idx < 0) {
+            err = "--dwm-bank " + path + ": nonzero alpha without r1_idx at block " + std::to_string(mixer_idx - 1);
+            return false;
+        }
+        if ((rb.sh_alpha != 0.0f || rb.routed_alpha != 0.0f) && bw.moe.layer < 0) {
+            err = "--dwm-bank " + path + ": MoE alpha set on non-MoE block " + std::to_string(mixer_idx - 1);
+            return false;
+        }
+        dwm_blocks_[bi] = DwmBlock{rb.wo_alpha, rb.sh_alpha, rb.routed_alpha, rb.r1_idx, rb.r2_idx};
+        if (rb.wo_alpha != 0.0f) {
+            if (rb.r2_idx >= 0) ++wo_r2;
+            else ++wo_r1;
+        }
+        if (rb.sh_alpha != 0.0f) ++sh_cnt;
+        if (rb.routed_alpha != 0.0f) ++rt_cnt;
+    }
+
+    const size_t vbytes = vecs.size() * sizeof(float);
+    for (int r = 0; r < tp_size_; ++r) {
+        cudaSetDevice(tp_dev_[r]);
+        if (cudaMalloc(&dwm_vecs_[r], vbytes) != cudaSuccess ||
+            cudaMemcpy(dwm_vecs_[r], vecs.data(), vbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(device_);
+            err = "--dwm-bank: failed to upload vectors to GPU " + std::to_string(tp_dev_[r]);
+            return false;
+        }
+    }
+    cudaSetDevice(device_);
+    dwm_n_vecs_ = (int) n_vecs;
+    const int wo_cnt = wo_r1 + wo_r2;
+    basalt::log::info("basalt mistral5",
+                      "DWM bank loaded: %s (%d targets: %d wo [%d rank-2, %d rank-1], %d sh_down, %d lat_up; %.1f KiB x %d rank%s)",
+                      path.c_str(), wo_cnt + sh_cnt + rt_cnt, wo_cnt, wo_r2, wo_r1, sh_cnt, rt_cnt,
+                      (double) vbytes / 1024.0, tp_size_, tp_size_ == 1 ? "" : "s");
+    return true;
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -1225,6 +1360,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         cudaSetDevice(device_);
         basalt::log::info("basalt mistral5", "TP=%d: preloaded CUDA kernels across %d devices", tp_size_, tp_size_);
     }
+    if (!load_dwm_bank(err)) return {model::Status::Error, "mistral5: " + err};
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);

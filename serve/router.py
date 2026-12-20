@@ -257,12 +257,22 @@ class Router(RouterStatus):
         return target or self.front
 
     def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
-        not registered yet (or refused) come from the config alone."""
+        """What /v1/models lists: every configured model (plus any DWM virtual alias), loaded or not; while the server
+        registers them, the ones not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+            raw = [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
+                   for slot in list(self.registry.slots)]
+            svcs = [slot.svc if slot.state == READY else None for slot in list(self.registry.slots)]
+        else:
+            raw = [self._row(svc) for svc in self.services]
+            svcs = list(self.services)
+        out = []
+        for row, svc in zip(raw, svcs):
+            out.append(row)
+            alias = getattr(svc, "dwm_alias", None) if svc is not None else None
+            if alias:
+                out.append({**row, "id": alias})
+        return out
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()

@@ -103,6 +103,53 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
         y[i] = a[i] + b[i];
 }
 
+__global__ void __launch_bounds__(kThreads) dwm_project_rows_kernel(float* __restrict__ y, int width4,
+                                                                    const float* __restrict__ v1,
+                                                                    const float* __restrict__ v2, float alpha,
+                                                                    const uint8_t* __restrict__ row_mask) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    if (row_mask != nullptr && row_mask[r] == 0) return;
+    float4* row4 = reinterpret_cast<float4*>(y + (size_t) r * (size_t) (width4 * 4));
+    const float4* v1_4 = reinterpret_cast<const float4*>(v1);
+    const float4* v2_4 = v2 ? reinterpret_cast<const float4*>(v2) : nullptr;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    for (int i = threadIdx.x; i < width4; i += kThreads) {
+        const float4 xv = row4[i];
+        const float4 u1 = v1_4[i];
+        s1 = fmaf(xv.x, u1.x, s1);
+        s1 = fmaf(xv.y, u1.y, s1);
+        s1 = fmaf(xv.z, u1.z, s1);
+        s1 = fmaf(xv.w, u1.w, s1);
+        if (v2_4) {
+            const float4 u2 = v2_4[i];
+            s2 = fmaf(xv.x, u2.x, s2);
+            s2 = fmaf(xv.y, u2.y, s2);
+            s2 = fmaf(xv.z, u2.z, s2);
+            s2 = fmaf(xv.w, u2.w, s2);
+        }
+    }
+    const float c1 = alpha * block_sum(s1);
+    const float c2 = v2_4 ? alpha * block_sum(s2) : 0.0f;
+    for (int i = threadIdx.x; i < width4; i += kThreads) {
+        float4 xv = row4[i];
+        const float4 u1 = v1_4[i];
+        xv.x = fmaf(-c1, u1.x, xv.x);
+        xv.y = fmaf(-c1, u1.y, xv.y);
+        xv.z = fmaf(-c1, u1.z, xv.z);
+        xv.w = fmaf(-c1, u1.w, xv.w);
+        if (v2_4) {
+            const float4 u2 = v2_4[i];
+            xv.x = fmaf(-c2, u2.x, xv.x);
+            xv.y = fmaf(-c2, u2.y, xv.y);
+            xv.z = fmaf(-c2, u2.z, xv.z);
+            xv.w = fmaf(-c2, u2.w, xv.w);
+        }
+        row4[i] = xv;
+    }
+}
+
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
@@ -918,12 +965,22 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+void dwm_project_rows(float* y, int rows, int width, const float* v1, const float* v2, float alpha,
+                      const uint8_t* row_mask, void* stream) {
+    if (rows <= 0 || alpha == 0.0f || v1 == nullptr) return;
+    if ((width & 3) != 0) throw std::runtime_error("mistral5 dwm_project_rows: width must be a multiple of 4");
+    bk::launch_pdl(dwm_project_rows_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   y, width >> 2, v1, v2, alpha, row_mask);
+    check("dwm_project_rows");
+}
+
 void warm_ops_kernels() {
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, embed_streams_kernel);
     (void) cudaFuncGetAttributes(&fa, replicate_kernel);
     (void) cudaFuncGetAttributes(&fa, relu2_kernel);
     (void) cudaFuncGetAttributes(&fa, add_kernel);
+    (void) cudaFuncGetAttributes(&fa, dwm_project_rows_kernel);
     (void) cudaFuncGetAttributes(&fa, bf16_lo_kernel);
     (void) cudaFuncGetAttributes(&fa, latent_combine_kernel);
     (void) cudaFuncGetAttributes(&fa, mtp_concat_kernel);
