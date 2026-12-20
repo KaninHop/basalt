@@ -80,7 +80,17 @@ struct PeerDirect::Impl {
     // the thread that queues the chains of a window: one request at a time
     std::thread th;
     std::atomic<int> req{0};
+    std::atomic<uint64_t> cached_lo{0}, cached_hi{0};
     std::atomic<bool> quit{false}, sleeping{false}, bad{false};
+
+    void mark_cached(int rows, bool on) {
+        if (rows < 1 || rows > 128) return;
+        const int bit = rows - 1;
+        const uint64_t mask = 1ull << (bit & 63);
+        std::atomic<uint64_t>& word = bit < 64 ? cached_lo : cached_hi;
+        if (on) word.fetch_or(mask, std::memory_order_release);
+        else word.fetch_and(~mask, std::memory_order_release);
+    }
     std::mutex mu;
     std::condition_variable cv;
     std::string launch_err;
@@ -257,31 +267,36 @@ struct PeerDirect::Impl {
     bool graph_logged = false;
 
     bool launch(int rows, std::string& err) {
+        // Pass 1: build any missing graphs across all peers before launching any chain,
+        // so a slower card's graph build never stalls behind another card's spin-wait.
+        for (Side& s : sides) {
+            if (s.graphs.find(rows) != s.graphs.end()) continue;
+            const auto drop_oldest = [&] {   // the least recently launched goes (its last launch is done with: the exec's destroy waits)
+                auto old = s.graphs.begin();
+                for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
+                    if (j->second.used < old->second.used) old = j;
+                mark_cached(old->first, false);
+                core::OnDevice on(s.dev);
+                cudaGraphExecDestroy(old->second.exec);
+                cudaGraphDestroy(old->second.graph);
+                s.graphs.erase(old);
+            };
+            if (s.graphs.size() >= max_graphs) drop_oldest();
+            while (s.graphs.size() > kGraphsKept) {
+                size_t free_b = 0, total = 0;
+                {
+                    core::OnDevice on(s.dev);
+                    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) (void) cudaGetLastError();
+                }
+                if (free_b == 0 || free_b >= kGraphFloor) break;
+                drop_oldest();
+            }
+            if (!build(s, rows, err)) return false;
+        }
+        mark_cached(rows, true);
+        // Pass 2: launch every peer card's chain together.
         for (Side& s : sides) {
             auto it = s.graphs.find(rows);
-            if (it == s.graphs.end()) {
-                const auto drop_oldest = [&] {   // the least recently launched goes (its last launch is done with: the exec's destroy waits)
-                    auto old = s.graphs.begin();
-                    for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
-                        if (j->second.used < old->second.used) old = j;
-                    core::OnDevice on(s.dev);
-                    cudaGraphExecDestroy(old->second.exec);
-                    cudaGraphDestroy(old->second.graph);
-                    s.graphs.erase(old);
-                };
-                if (s.graphs.size() >= max_graphs) drop_oldest();
-                while (s.graphs.size() > kGraphsKept) {
-                    size_t free_b = 0, total = 0;
-                    {
-                        core::OnDevice on(s.dev);
-                        if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) (void) cudaGetLastError();
-                    }
-                    if (free_b == 0 || free_b >= kGraphFloor) break;
-                    drop_oldest();
-                }
-                if (!build(s, rows, err)) return false;
-                it = s.graphs.find(rows);
-            }
             it->second.used = ++s.tick;
             core::OnDevice on(s.dev);
             if (const cudaError_t ce = cudaGraphLaunch(it->second.exec, s.stream); ce != cudaSuccess) {
@@ -600,6 +615,13 @@ bool PeerDirect::settle(std::string& err) {
         return false;
     }
     return true;
+}
+
+bool PeerDirect::cached(int rows) const {
+    if (rows < 1 || rows > 128) return false;
+    const int bit = rows - 1;
+    const std::atomic<uint64_t>& word = bit < 64 ? impl_->cached_lo : impl_->cached_hi;
+    return (word.load(std::memory_order_acquire) & (1ull << (bit & 63))) != 0;
 }
 
 PeerLink PeerDirect::link(int layer) const { return impl_->link(layer); }

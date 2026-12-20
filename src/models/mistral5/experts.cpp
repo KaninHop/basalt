@@ -419,7 +419,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
 bool TierExperts::launch_peers(int rows, std::string& err) {
     Impl& p = *impl_;
     if (!p.pd || rows > p.pd->rows()) return true;
+    const bool need_build = !p.pd->cached(rows);
     if (failed(err) || !p.pd->post(rows, err)) return false;   // queued by a thread of its own while this one launches the window
+    if (need_build && !p.pd->settle(err)) return false;        // finish graph builds before body_tp queues events on peer devices
     p.direct_on = true;
     return true;
 }

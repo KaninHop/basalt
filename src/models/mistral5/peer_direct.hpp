@@ -35,6 +35,8 @@ public:
     /// cards, which the caller's thread must not: it serves the doorbell); `settle` waits until they are queued.
     bool post(int rows, std::string& err);
     bool settle(std::string& err);
+    /// True when every peer card already holds a built graph for `rows`.
+    bool cached(int rows) const;
     PeerLink link(int layer) const;
     /// After a window's launch: waits (on `main`) for each peer's last layer, so the next window finds the buffers free.
     void end(cudaStream_t main);
