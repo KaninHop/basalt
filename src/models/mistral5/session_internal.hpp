@@ -303,6 +303,8 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool prefill_mixed_images() const override;
+    int prefill_mixed_chunk_rows() const override { return 16384; }
     model::Result prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
     int prefill_batch_rows() const override;
     int prefill_batch_lanes() const override;
@@ -390,7 +392,8 @@ private:
     void decode_own(Work& w, const MoeWeights& mw, int rows);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                      const model::PrefillImageSpan* imgs = nullptr, int n_imgs = 0);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);

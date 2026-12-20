@@ -13,6 +13,8 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -628,9 +630,22 @@ bool PrefillLane::init(Mistral5Model& m, int idx, int max_chunk, std::string& er
         destroy();
         return false;
     }
+    static const bool ep_tp_low_prio = []() {
+        const char* e = std::getenv("MISTRAL5_EP_TP_LOW_PRIO");
+        return e && std::strcmp(e, "1") == 0;
+    }();
     for (int r = 1; r < tp_size; ++r) {
         cudaSetDevice(tp_dev[r]);
-        if (cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking) != cudaSuccess) {
+        cudaError_t ce = cudaSuccess;
+        if (ep_tp_low_prio) {
+            int p_lo = 0, p_hi = 0;
+            cudaDeviceGetStreamPriorityRange(&p_lo, &p_hi);
+            const int mid_prio = (p_lo + p_hi) / 2;
+            ce = cudaStreamCreateWithPriority(&st[r], cudaStreamNonBlocking, mid_prio);
+        } else {
+            ce = cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking);
+        }
+        if (ce != cudaSuccess) {
             cudaSetDevice(prev);
             err = "cannot create prefill lane TP stream on GPU " + std::to_string(tp_dev[r]);
             destroy();
@@ -716,9 +731,22 @@ bool Mistral5Model::shared_init(std::string& err) {
         err = "cannot create an event";
         return false;
     }
+    static const bool ep_tp_low_prio = []() {
+        const char* e = std::getenv("MISTRAL5_EP_TP_LOW_PRIO");
+        return e && std::strcmp(e, "1") == 0;
+    }();
     for (int r = 1; r < tp_size_; ++r) {
         cudaSetDevice(tp_dev_[r]);
-        if (cudaStreamCreateWithFlags(&tp_streams_[r], cudaStreamNonBlocking) != cudaSuccess) {
+        cudaError_t ce = cudaSuccess;
+        if (ep_tp_low_prio) {
+            int p_lo = 0, p_hi = 0;
+            cudaDeviceGetStreamPriorityRange(&p_lo, &p_hi);
+            const int mid_prio = (p_lo + p_hi) / 2;
+            ce = cudaStreamCreateWithPriority(&tp_streams_[r], cudaStreamNonBlocking, mid_prio);
+        } else {
+            ce = cudaStreamCreateWithFlags(&tp_streams_[r], cudaStreamNonBlocking);
+        }
+        if (ce != cudaSuccess) {
             cudaSetDevice(device_);
             err = "cannot create TP stream on GPU " + std::to_string(tp_dev_[r]);
             return false;

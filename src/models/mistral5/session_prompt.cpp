@@ -25,22 +25,50 @@ bool ragged_prefill_enabled() {
     }();
     return on;
 }
+
+bool mixed_prefill_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_MIXED_PREFILL");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
 }
+}
+
+bool Session::prefill_mixed_images() const { return mixed_prefill_enabled(); }
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                           const model::PrefillImageSpan* imgs, int n_imgs) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);
-        if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        const float* win_embeds = embeds;
+        if (!win_embeds && imgs && n_imgs > 0) {
+            for (int i = 0; i < n_imgs; ++i) {
+                const model::PrefillImageSpan& sp = imgs[i];
+                if (sp.n_rows <= 0 || !sp.rows) continue;
+                const int64_t sp_end = sp.pos + sp.n_rows;
+                if (sp_end <= pos0) continue;
+                if (sp.pos >= pos0 + rows) break;
+                if (sp.pos <= pos0) {
+                    rows = std::min(rows, (int) (sp_end - pos0));
+                    win_embeds = sp.rows + (size_t) (pos0 - sp.pos) * E;
+                } else {
+                    rows = std::min(rows, (int) (sp.pos - pos0));
+                }
+                break;
+            }
+        }
+        if (win_embeds && cudaMemcpyAsync(w_.hn, win_embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
         }
-        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+        return forward(tokens, rows, pos0, 0, win_embeds ? w_.hn : nullptr, err);
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
@@ -76,9 +104,38 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     cudaSetDevice(m_.device());
                 }
             } else {
+                const int64_t c_pos = at(s);
+                bool has_img_overlap = false;
+                if (imgs && n_imgs > 0) {
+                    for (int i = 0; i < n_imgs; ++i) {
+                        const model::PrefillImageSpan& sp = imgs[i];
+                        if (sp.n_rows <= 0 || !sp.rows) continue;
+                        if (sp.pos + sp.n_rows <= c_pos) continue;
+                        if (sp.pos >= c_pos + n) break;
+                        has_img_overlap = true;
+                        break;
+                    }
+                }
                 embed_streams(m_.embedding(), w.io, n, E, w.streams, stream_);
+                if (has_img_overlap) {
+                    for (int i = 0; i < n_imgs; ++i) {
+                        const model::PrefillImageSpan& sp = imgs[i];
+                        if (sp.n_rows <= 0 || !sp.rows) continue;
+                        const int64_t sp_end = sp.pos + sp.n_rows;
+                        if (sp_end <= c_pos) continue;
+                        if (sp.pos >= c_pos + n) break;
+                        const int64_t ov0 = std::max(c_pos, sp.pos);
+                        const int64_t ov1 = std::min(c_pos + n, sp_end);
+                        const int ov_n = (int) (ov1 - ov0);
+                        const int row_off = (int) (ov0 - c_pos);
+                        cudaMemcpyAsync(w.hn + (size_t) row_off * E, sp.rows + (size_t) (ov0 - sp.pos) * E,
+                                        (size_t) ov_n * E * sizeof(float), cudaMemcpyHostToDevice, stream_);
+                        replicate_streams(w.hn + (size_t) row_off * E, ov_n, E,
+                                          w.streams + (size_t) row_off * kStreams * E, stream_);
+                    }
+                }
                 if (N > 1) {
-                    if (m_.embedding_host()) {
+                    if (!has_img_overlap && m_.embedding_host()) {
                         for (int r = 1; r < N; ++r) {
                             cudaSetDevice(m_.tp_dev(r));
                             const cudaStream_t st = m_.tp_stream(r);
@@ -200,14 +257,16 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
     std::vector<int> active_idx;
     active_idx.reserve((size_t) n);
     int total_rows = 0;
+    bool has_images = false;
     for (int i = 0; i < n; ++i) {
         if (reqs[i].n_tokens < 0) return {model::Status::Error, "mistral5: negative prefill_batch token count"};
         if (reqs[i].n_tokens == 0) continue;
+        if (reqs[i].n_images > 0) has_images = true;
         active_idx.push_back(i);
         total_rows += reqs[i].n_tokens;
     }
     if (active_idx.empty()) return {};
-    if (max_lanes == 1 && (total_rows > lane_cap || total_rows > kTpRowTableCap)) {
+    if (has_images || (max_lanes == 1 && (total_rows > lane_cap || total_rows > kTpRowTableCap))) {
         for (int i : active_idx)
             if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
         return {};
@@ -607,7 +666,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r.images, r.n_images)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

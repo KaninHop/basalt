@@ -146,8 +146,9 @@ Flow SessionRequest::read_to(int64_t to) {
     if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+        const bool can_fold_end = (to == n - 1 && to != prompt_end_at);
+        if (batch && (can_fold_end || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                                       runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;

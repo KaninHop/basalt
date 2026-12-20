@@ -1153,7 +1153,25 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
         const float* rw_s = rw + (size_t) r0 * k;
         const size_t q8_n_bytes = ep_has_mmq_ ? std::min(mmq::q8_bytes(n, LT), mmq::q8_bytes(ep_chunk_, LT)) : 0;
 
+        static const bool ep_peer_mmq_quant = []() {
+            const char* e = std::getenv("MISTRAL5_EP_PEER_MMQ_QUANT");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        bool need_main_mmq_quant = false;
         if (ep_has_mmq_) {
+            if (!ep_peer_mmq_quant) {
+                need_main_mmq_quant = true;
+            } else {
+                for (size_t c = 0; c < ep_peers_.size(); ++c) {
+                    const PeerEp& p = ep_peers_[c];
+                    if (p.active && p.use_mmq && !p.p2p && p.has_layer[(size_t) l]) {
+                        need_main_mmq_quant = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (need_main_mmq_quant) {
             mmq::quantize(ep_lat_src_ + (size_t) r0 * LT, nullptr, ep_q8_main_, kTypeMxfp4, LT, LT, n, st);
             for (size_t c = 0; c < ep_peers_.size(); ++c) {
                 PeerEp& p = ep_peers_[c];
@@ -1179,7 +1197,13 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
             if (p.use_mmq) {
                 const int M = p.mmq_m[(size_t) l];
                 if (p.p2p) {
-                    cudaMemcpyPeerAsync(p.xq_src, p.dev, ep_q8_main_, main_dev, q8_n_bytes, p.st);
+                    if (ep_peer_mmq_quant) {
+                        cudaMemcpyPeerAsync(p.out, p.dev, ep_lat_src_ + (size_t) r0 * LT, main_dev,
+                                            (size_t) n * LT * sizeof(float), p.st);
+                        mmq::quantize(p.out, nullptr, p.xq_src, kTypeMxfp4, LT, LT, n, p.st);
+                    } else {
+                        cudaMemcpyPeerAsync(p.xq_src, p.dev, ep_q8_main_, main_dev, q8_n_bytes, p.st);
+                    }
                     cudaMemcpyPeerAsync(p.ids, p.dev, ids_s, main_dev, (size_t) pairs * 4, p.st);
                     cudaMemcpyPeerAsync(p.rw, p.dev, rw_s, main_dev, (size_t) pairs * 4, p.st);
                 } else {

@@ -2,6 +2,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <cstdlib>
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -89,6 +91,13 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    static const int64_t prompt_end_min = []() -> int64_t {
+        if (const char* e = std::getenv("BASALT_PROMPT_END_CHECKPOINT_MIN")) return std::atoll(e);
+        return 16384;
+    }();
+    prompt_end_at = -1;
+    if (runtime_.o.prompt_cache > 0 && prompt_end_min > 0 && n - 1 >= prompt_end_min && n - 1 > resume && turn_at != n - 1)
+        prompt_end_at = n - 1;
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
