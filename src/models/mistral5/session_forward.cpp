@@ -754,7 +754,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
         float* qw = (r == 0) ? w.qw : tw[r]->qw;
         const SdsaCache& sc = batch ? segs_[0].s->tp_caches_[r][(size_t) sdsa_state] : tp_caches_[r][(size_t) sdsa_state];
         if (batch) {
-            const size_t li = (size_t) sdsa_state * kBatchCap;
+            const size_t li = (size_t) sdsa_state * (size_t) row_kv_stride_;
             kv_store_rows_split(proj + qh, proj + qh + g_.head_dim, ld_q, pos_p[r], rows, bs.tp_sdsa[r].row_kv + li, sc, r, N, st[r]);
             idx_prepare_rows_split(iq_full_p[r], kw, kwr, sr.k_norm, sr.k_norm_b, g_.idx_eps, pos_p[r], rows, H, head_scale,
                                    bs.tp_sdsa[r].row_ik + li, sc, qf, qw, r, N, st[r]);
@@ -882,7 +882,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
             cudaSetDevice(m_.tp_dev(r));
             TpSdsaWork& sw = bs.tp_sdsa[r];
             const SdsaCache& sc = batch ? segs_[0].s->tp_caches_[r][(size_t) sdsa_state] : tp_caches_[r][(size_t) sdsa_state];
-            const uint8_t* const* rkv = batch ? (sw.row_kv + (size_t) sdsa_state * kBatchCap + r0) : nullptr;
+            const uint8_t* const* rkv = batch ? (sw.row_kv + (size_t) sdsa_state * (size_t) row_kv_stride_ + r0) : nullptr;
             sdsa_attend_split_partial(q_full_p[r] + (size_t) r0 * qd, qd, pos_p[r] + r0, sw.sel, sw.sel_cnt, tlen, g_.n_head,
                                       g_.top_k, attn_scale, sc, max_keys_all, r, N, sw.attn_scr, sw.part_o, sw.part_ml, st[r],
                                       rkv);
@@ -1024,6 +1024,26 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
                 gdp_conv_prep(proj, P, br.gdp.conv, cst, rows, tgs, rcv, rin, ab, abw, br.gdp.a_log, br.gdp.dt_bias, st[r]);
                 gdp_scan(rcv, ab, abw, gst, rows == 1 ? gst : (r == 0 ? gs_win_ : tp_gs_win_[r]) + (size_t) br.state * sf, rows,
                          tgs, go, st[r]);
+            }
+        } else if (batch) {
+            const int64_t oc = tgs.out_cols();
+            for (const Seg& sg : segs_) {
+                float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
+                const float* sg_proj = proj + (size_t) sg.row0 * P;
+                float* sg_conv = conv + (size_t) sg.row0 * cc;
+                float* sg_ab = ab + (size_t) sg.row0 * lab;
+                gdp_conv_prep(sg_proj, P, br.gdp.conv, sg_cst, sg.rows, tgs, sg_conv, nullptr, sg_ab, lab, br.gdp.a_log,
+                              br.gdp.dt_bias, st[r]);
+                gdp_conv_commit(sg_proj, P, 0, sg_cst, 1, sg.rows, tgs, st[r]);
+                gdp_gram(sg_conv, sg_ab, lab, sg.rows, tgs, st[r]);
+            }
+            if (r == 0 && scan_fork_ >= 0) experts_beside(w, rows);
+            for (const Seg& sg : segs_) {
+                float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
+                const float* sg_conv = conv + (size_t) sg.row0 * cc;
+                const float* sg_ab = ab + (size_t) sg.row0 * lab;
+                float* sg_go = go + (size_t) sg.row0 * oc;
+                gdp_scan_prompt(sg_conv, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r]);
             }
         } else {
             gdp_conv_prep(proj, P, br.gdp.conv, cst, rows, tgs, conv, nullptr, ab, lab, br.gdp.a_log, br.gdp.dt_bias, st[r]);
@@ -1303,8 +1323,9 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
     }
     cudaSetDevice(m_.device());
     if (!segs_.empty()) {
-        for (const Seg& sg : segs_)
-            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (window)
+            for (const Seg& sg : segs_)
+                cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head > 0) {
             if (m_.tp_head_sharded()) {
                 const float* lg_cp[TpAllReduce::kMaxRanks] = {};

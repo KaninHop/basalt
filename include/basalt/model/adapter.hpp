@@ -218,6 +218,17 @@ public:
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// Maximum total tokens across multiple sessions in a single ragged prefill_batch() call (0: unsupported).
+    virtual int prefill_batch_rows() const { return 0; }
+    /// Ragged concurrent prefill across `n` sessions in one batched forward pass (no head logits).
+    /// Each `reqs[i]` carries `tokens`, `n_tokens`, `pos` for `sessions[i]`.
+    /// Default falls back to serial prefill_chunk().
+    virtual Result prefill_batch(ModelSession* const* sessions, const PrefillRequest* reqs, int n) {
+        for (int i = 0; i < n; ++i) {
+            if (Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
+        }
+        return {};
+    }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between

@@ -165,8 +165,9 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
+            if (defer_read >= 0) {   // the slot takes any root/turn checkpoint still ahead of the deferred read
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
+                if (root_at > defer_read) sl.pend_root = root_at;
                 if (turn_at > defer_read) sl.pend_check = turn_at;
                 sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
             }

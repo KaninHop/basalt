@@ -115,6 +115,17 @@ Flow SessionRequest::prepare_image() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    if (at == read_from)
+        for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+    const int pb_rows = rt_.session().prefill_batch_rows();
+    const bool batch_admit = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+    if (pb_rows > 0 && batch_admit && to > at && next_block_ >= blocks_.size() && ppl == nullptr) {
+        batch_first = true;
+        defer_read = at;
+        fold_p0 = at;
+        at = n - 1;
+        return Flow::proceed;
+    }
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
@@ -131,8 +142,6 @@ Flow SessionRequest::read_to(int64_t to) {
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
-    if (at == read_from)
-        for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
     if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.

@@ -24,7 +24,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
+        const int64_t next_ckpt = (sl.pend_root > sl.p) ? sl.pend_root : sl.pend_check;
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), next_ckpt, s.max_window());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -348,13 +349,23 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             first->mark(FirstTokenTiming::Windows, Clock::now());
             ++first->windows;
         }
+        if (sl.p == sl.pend_root) {
+            if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                return false;
+            }
+            if (!sl.pend.empty()) ckd_finish();
+            sl.pend_root = -1;
+            if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+        }
         if (sl.p == sl.pend_check) {
-            if (!slot_turn_checkpoint(b)) {
+            if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                 return false;
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
             if (!sl.pend.empty()) ckd_finish();
+            sl.pend_check = -1;
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
         }
         sl.gap_armed = false;   // the first window after a read is not judged

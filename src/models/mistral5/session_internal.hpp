@@ -34,6 +34,8 @@ constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_bat
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
+/// Row-table capacity covering PromptPath::kTpMaxChunk (2048) and MISTRAL5_TP_CHUNK=3072.
+constexpr int kTpRowTableCap = 3072;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -261,10 +263,14 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
+    int prefill_batch_rows() const override;
+    int prompt_fold_window() const override { return max_window(); }
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_window_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    void between_requests() override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
@@ -298,9 +304,8 @@ private:
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
-    /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
-    /// the window kernels at any count, each row bitwise what it is alone).
-    bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
+    /// Whether `rows` rows run the prompt path's products: a prompt chunk's, or a ragged concurrent prefill batch's.
+    bool prompt_rows(int rows) const { return ragged_prompt_ || (rows > kRows && segs_.empty()); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -418,11 +423,13 @@ private:
     int head_rows_ = 0;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
-    std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    std::vector<Seg> segs_;                  // the leader's, while a batch window or ragged prefill is staged and run
     bool any_head_ = false;
     bool dwm_on_ = false;
     bool batch_dwm_any_ = false;
     bool batch_dwm_all_ = false;
+    bool ragged_prompt_ = false;
+    int row_kv_stride_ = kBatchCap;
 };
 
 }  // namespace basalt::models::mistral5

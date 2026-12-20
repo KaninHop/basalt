@@ -4,16 +4,26 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+
+bool ragged_prefill_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_RAGGED_PREFILL");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
 }
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
@@ -155,6 +165,224 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+
+int Session::prefill_window_rows() const {
+    if (m_.slots() <= 1) return 0;
+    return m_.tp_size() > 1 ? PromptPath::tp_max_chunk() : kGridRows;
+}
+
+int Session::prefill_batch_rows() const {
+    if (m_.tp_size() <= 1 || !m_.tp_sdsa_sharded() || m_.slots() <= 1 || !ragged_prefill_enabled()) return 0;
+    return PromptPath::tp_max_chunk();
+}
+
+void Session::between_requests() {
+    end_prompt();
+}
+
+model::Result Session::prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) {
+    if (n <= 0) return {};
+    if (m_.tp_size() <= 1 || !m_.tp_sdsa_sharded() || !ragged_prefill_enabled()) {
+        for (int i = 0; i < n; ++i)
+            if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
+        return {};
+    }
+    int total_rows = 0;
+    for (int i = 0; i < n; ++i) {
+        if (reqs[i].n_tokens < 0) return {model::Status::Error, "mistral5: negative prefill_batch token count"};
+        total_rows += reqs[i].n_tokens;
+    }
+    if (total_rows <= 0) return {};
+    if (total_rows > PromptPath::tp_max_chunk() || total_rows > kTpRowTableCap) {
+        for (int i = 0; i < n; ++i)
+            if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
+        return {};
+    }
+
+    // Validate all segments up front before mutating session state.
+    for (int i = 0; i < n; ++i) {
+        if (reqs[i].n_tokens == 0) continue;
+        Session* s = static_cast<Session*>(sessions[i]);
+        if (s->stale_ && reqs[i].pos > 0) return stale();
+        if (reqs[i].pos + reqs[i].n_tokens > m_.context())
+            return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+        if (model::Result b = s->ensured(reqs[i].pos + reqs[i].n_tokens); !b.ok()) return b;
+    }
+
+    std::string err;
+    bool windows = false;
+    if (!prompt_->begin(stream_, total_rows, windows, err)) return {model::Status::Error, "mistral5: " + err};
+    if (windows || total_rows > prompt_->chunk_rows()) {
+        for (int i = 0; i < n; ++i)
+            if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
+        return {};
+    }
+
+    for (int i = 0; i < n; ++i) {
+        if (reqs[i].n_tokens == 0) continue;
+        Session* s = static_cast<Session*>(sessions[i]);
+        s->stale_ = true;
+        if (!s->settle(reqs[i].pos, err)) return {model::Status::Error, "mistral5: " + err};
+        s->hist_.resize((size_t) std::min<int64_t>(reqs[i].pos, (int64_t) s->hist_.size()));
+        m_.draft_ctx(reqs[i].tokens, reqs[i].n_tokens, -1, stream_);
+    }
+
+    struct RaggedScope {
+        Session* self;
+        ~RaggedScope() {
+            self->ragged_prompt_ = false;
+            self->segs_.clear();
+            self->batch_dwm_any_ = false;
+            self->batch_dwm_all_ = false;
+            self->row_kv_stride_ = kBatchCap;
+        }
+    } scope{this};
+
+    segs_.clear();
+    batch_dwm_any_ = false;
+    batch_dwm_all_ = true;
+    std::vector<int32_t> tokens_flat((size_t) total_rows);
+    std::vector<int32_t> pos_flat((size_t) total_rows);
+    std::vector<const int32_t*> seg_toks;
+    seg_toks.reserve((size_t) n);
+    int cur_row = 0;
+    for (int i = 0; i < n; ++i) {
+        const int rn = reqs[i].n_tokens;
+        if (rn == 0) continue;
+        Session* s = static_cast<Session*>(sessions[i]);
+        const int64_t keys = s->keys_of(reqs[i].pos + rn - 1);
+        segs_.push_back({s, cur_row, rn, reqs[i].pos, keys});
+        seg_toks.push_back(reqs[i].tokens);
+        std::memcpy(tokens_flat.data() + cur_row, reqs[i].tokens, (size_t) rn * sizeof(int32_t));
+        for (int j = 0; j < rn; ++j) pos_flat[(size_t) (cur_row + j)] = (int32_t) (reqs[i].pos + j);
+        batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
+        batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
+        cur_row += rn;
+    }
+    if (segs_.empty()) return {};
+
+    BatchScratch& b = m_.batch();
+    const int slot = (int) (b.stage_n++ % kStage);
+    core::window_sync::host_sync(b.stage_ev[slot]);
+    const int N = m_.tp_size();
+    const int Ls = g_.sdsa_layers();
+    row_kv_stride_ = total_rows;
+    try {
+        for (int tr = 0; tr < N; ++tr) {
+            const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kTpRowTableCap;
+            const uint8_t** thi = th + (size_t) Ls * kTpRowTableCap;
+            for (const Seg& sg : segs_)
+                for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
+                    for (int l = 0; l < Ls; ++l) {
+                        th[(size_t) l * (size_t) total_rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].kv;
+                        thi[(size_t) l * (size_t) total_rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].idx;
+                    }
+            cudaSetDevice(m_.tp_dev(tr));
+            const cudaStream_t st = m_.tp_stream(tr);
+            const size_t bytes = (size_t) Ls * (size_t) total_rows * sizeof(void*);
+            cudaMemcpyAsync(b.tp_sdsa[tr].row_kv, th, bytes, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(b.tp_sdsa[tr].row_ik, thi, bytes, cudaMemcpyHostToDevice, st);
+        }
+        if (m_.dwm_loaded() && batch_dwm_any_ && !batch_dwm_all_) {
+            uint8_t* dh = b.row_dwm_h + (size_t) slot * kTpRowTableCap;
+            for (const Seg& sg : segs_) {
+                const uint8_t on = sg.s->dwm_on_ ? 1u : 0u;
+                std::fill(dh + sg.row0, dh + sg.row0 + sg.rows, on);
+            }
+            for (int tr = 0; tr < N; ++tr) {
+                cudaSetDevice(m_.tp_dev(tr));
+                cudaMemcpyAsync(b.row_dwm[tr], dh, (size_t) total_rows, cudaMemcpyHostToDevice, m_.tp_stream(tr));
+            }
+        }
+        cudaSetDevice(m_.device());
+        cudaEventRecord(b.stage_ev[slot], stream_);
+
+        prompt_->use(0);
+        prompt_->stage_ragged(tokens_flat.data(), pos_flat.data(), total_rows, stream_);
+        Work& w = prompt_->work();
+        const int E = g_.n_embd;
+        embed_streams(m_.embedding(), w.io, total_rows, E, w.streams, stream_);
+        if (m_.embedding_host()) {
+            for (int r = 1; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                const cudaStream_t st = m_.tp_stream(r);
+                prompt_->tp_stage_tokens(r, total_rows, st);
+                embed_streams(m_.embedding(), prompt_->tp_work(r).io, total_rows, E, prompt_->tp_work(r).streams, st);
+            }
+            cudaSetDevice(m_.device());
+        } else {
+            float* dsts[TpAllReduce::kMaxRanks] = {};
+            void* vst[TpAllReduce::kMaxRanks] = {stream_};
+            for (int r = 1; r < N; ++r) {
+                dsts[r] = prompt_->tp_work(r).streams;
+                vst[r] = m_.tp_stream(r);
+            }
+            m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) total_rows * kStreams * E);
+            for (int r = 1; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                prompt_->tp_stage_tokens(r, total_rows, m_.tp_stream(r));
+            }
+            cudaSetDevice(m_.device());
+        }
+
+        prompt_->start(stream_);
+        ragged_prompt_ = true;
+        body_tp(w, total_rows, 0, 0, /*window=*/false);
+        ragged_prompt_ = false;
+
+        // Clear leader batch state before per-segment MTP history calls.
+        const std::vector<Seg> done_segs = std::move(segs_);
+        segs_.clear();
+        row_kv_stride_ = kBatchCap;
+        batch_dwm_any_ = false;
+        batch_dwm_all_ = false;
+
+        if (m_.mtp()) {
+            for (size_t i = 0; i < done_segs.size(); ++i) {
+                const Seg& sg = done_segs[i];
+                const int32_t* tk = seg_toks[i];
+                if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
+                    cudaMemcpyAsync(sg.s->ds_.w.hn, sg.s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!sg.s->mtp_history(sg.s->w_, sg.pos - 1, 1, tk, sg.s->ds_.w.hn, err))
+                        return {model::Status::Error, "mistral5: " + err};
+                }
+                if (sg.rows > 1 && !sg.s->mtp_history(w, sg.pos, sg.rows - 1, tk + 1, w.hn + (size_t) sg.row0 * E, err))
+                    return {model::Status::Error, "mistral5: " + err};
+                cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                                cudaMemcpyDeviceToDevice, stream_);
+                sg.s->mtp_next_ = sg.pos + sg.rows - 1;
+            }
+        }
+        prompt_->use(0);
+
+        for (int r = 1; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: ragged prefill failed on TP rank " + std::to_string(r)};
+            }
+        }
+        cudaSetDevice(m_.device());
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: ragged prefill failed"};
+        if (!check(err)) return {model::Status::Error, "mistral5: " + err};
+
+        for (size_t i = 0; i < done_segs.size(); ++i) {
+            const Seg& sg = done_segs[i];
+            sg.s->hist_.insert(sg.s->hist_.end(), seg_toks[i], seg_toks[i] + sg.rows);
+            sg.s->win_pos_ = sg.pos + sg.rows;
+            sg.s->win_rows_ = 0;
+            sg.s->head_rows_ = 0;
+            sg.s->stale_ = false;
+        }
+    } catch (const std::exception& e) {
+        scan_fork_ = -1;
+        prompt_->hold(false);
+        cudaSetDevice(m_.device());
+        return {model::Status::Error, std::string("mistral5: ") + e.what()};
+    }
+    return {};
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.

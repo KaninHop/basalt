@@ -430,7 +430,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
             const int64_t score_cap = std::max<int64_t>(8ll << 20, 32ll * local_ctx);
             const size_t tile = (size_t) TpAllReduce::kLseTileRows;
             const size_t tk = (size_t) g.top_k;
-            const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kBatchCap * sizeof(void*);
+            const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap * sizeof(void*);
             for (int r = 0; r < tp_size; ++r) {
                 cudaSetDevice(b.tp_dev[r]);
                 TpSdsaWork& sw = b.tp_sdsa[r];
@@ -450,7 +450,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                 sw.part_ml = (SdsaPart*) a(tile * (size_t) g.n_head * sizeof(SdsaPart));
                 if (rows > 0) {
                     sw.row_kv = (const uint8_t**) a(2 * rk_bytes);
-                    sw.row_ik = sw.row_kv + (size_t) g.sdsa_layers() * (size_t) kBatchCap;
+                    sw.row_ik = sw.row_kv + (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap;
                     rok = rok && cudaHostAlloc((void**) &b.tp_row_kv_h[r], (size_t) kStage * 2 * rk_bytes,
                                                cudaHostAllocPortable) == cudaSuccess;
                 }
@@ -503,8 +503,8 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         err = "cannot pin the batched drafter's staging";
         return false;
     }
-    if (cudaMalloc(&b.row_dwm[0], (size_t) kBatchCap) != cudaSuccess ||
-        cudaHostAlloc((void**) &b.row_dwm_h, (size_t) kStage * kBatchCap, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaMalloc(&b.row_dwm[0], (size_t) kTpRowTableCap) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_dwm_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot allocate the batch DWM row mask";
         return false;
@@ -513,7 +513,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         const int prev = b.tp_dev[0];
         for (int r = 1; r < tp_size; ++r) {
             cudaSetDevice(b.tp_dev[r]);
-            if (cudaMalloc(&b.row_dwm[r], (size_t) kBatchCap) != cudaSuccess) {
+            if (cudaMalloc(&b.row_dwm[r], (size_t) kTpRowTableCap) != cudaSuccess) {
                 cudaGetLastError();
                 cudaSetDevice(prev);
                 err = "cannot allocate the batch DWM row mask on GPU " + std::to_string(b.tp_dev[r]);

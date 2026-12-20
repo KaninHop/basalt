@@ -536,6 +536,16 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
+void PromptPath::stage_ragged(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
+    cudaEventSynchronize(staged_);
+    std::memcpy(io_h_, tokens, (size_t) rows * sizeof(int32_t));
+    std::memcpy(io_h_ + kMaxChunk, positions, (size_t) rows * sizeof(int32_t));
+    Work& w = *w_;
+    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+}
+
 void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();

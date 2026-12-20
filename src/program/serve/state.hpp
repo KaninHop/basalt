@@ -539,6 +539,7 @@ public:
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, and the position of the turn checkpoint in that read (-1: none)
         std::vector<int32_t> pend;
+        int64_t pend_root = -1;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
@@ -563,7 +564,7 @@ public:
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
     /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
     /// (select_slot_checkpoints).
-    bool slot_turn_checkpoint(int b);
+    bool slot_turn_checkpoint(int b, bool is_root = false);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch

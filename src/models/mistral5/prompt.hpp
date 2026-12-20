@@ -101,6 +101,8 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    /// A ragged batch's flattened tokens and per-row positions to the work's io (and io_h_ for TP peers).
+    void stage_ragged(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.

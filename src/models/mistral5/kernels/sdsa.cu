@@ -861,8 +861,9 @@ template <KvFmt F>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_split_partial_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_cnt, int heads, int top_k,
-    float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ part_o,
-    SdsaPart* __restrict__ part_ml, int r0, int tp_rank, int tp_shift) {
+    float scale, const uint8_t* __restrict__ cache0, const uint8_t* const* __restrict__ row_cache, int64_t cs,
+    float* __restrict__ part_o, SdsaPart* __restrict__ part_ml, int r0, int tp_rank, int tp_shift) {
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + blockIdx.x] : cache0;
     attend_tiles_stage<F, true, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1,
                                       nullptr, nullptr, part_o, r0, sel_cnt, tp_rank, tp_shift, part_ml);
 }
@@ -1731,27 +1732,27 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
         const char* e = std::getenv("MISTRAL5_TP_WHOLE_ATTN");
         return !e || std::atoi(e) != 0;
     }();
-    if (whole_attn && rows >= 32 && !row_kv) {
+    if (whole_attn && rows >= 32) {
         switch (c.fmt) {
             case KvFmt::Nvfp4:
                 attend_rows_split_partial_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
             case KvFmt::Fp8:
                 attend_rows_split_partial_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
             case KvFmt::Int8:
                 attend_rows_split_partial_kernel<KvFmt::Int8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
             case KvFmt::Bf16:
                 attend_rows_split_partial_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
             case KvFmt::Fp8K4V:
                 attend_rows_split_partial_kernel<KvFmt::Fp8K4V><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, cs, part_o, part_ml, 0, tp_rank, shift);
+                    q, ld_q, pos, sel, sel_cnt, heads, top_k, scale, c.kv, row_kv, cs, part_o, part_ml, 0, tp_rank, shift);
                 break;
         }
         check("sdsa_attend_split_partial_rows");

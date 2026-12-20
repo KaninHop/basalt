@@ -529,14 +529,14 @@ void Runtime::note_state_refused(const char* what, const std::string& why) {
     basalt::log::warn("basalt serve", "%s skipped: %s (the conversation is read again when it returns)", what, why.c_str());
 }
 
-bool Runtime::slot_turn_checkpoint(int b) {
+bool Runtime::slot_turn_checkpoint(int b, bool is_root) {
     BSlot& sl = bs[(size_t) b];
     if (o.prompt_cache <= 0) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
-    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
+    if (!capture_check(slot_session(b), sl.p, is_root ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
         if (!state_refused) return false;
-        note_state_refused("a turn checkpoint", err);
+        note_state_refused(is_root ? "a root checkpoint" : "a turn checkpoint", err);
         err.clear();
         return true;
     }
@@ -551,7 +551,8 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return (int64_t) k.ids.size() == media_end && k.imgs == sl.imgs;
     });
     // the anchor stays beside the root and the latest turn ends; a new one replaces it
-    if (sl.pend_anchor)
+    const bool set_anchor = !is_root && sl.pend_anchor;
+    if (set_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
     const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
@@ -560,7 +561,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
-    c.anchor = sl.pend_anchor;
+    c.anchor = set_anchor;
     sl.checks.push_back(std::move(c));
     trim_check_pool();
     return true;

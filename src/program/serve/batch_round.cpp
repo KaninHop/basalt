@@ -488,6 +488,128 @@ bool Runtime::batch_round() {
         }
     }
     if (act.empty()) return true;
+    // Ragged multi-slot concurrent prefill phase (for models exposing prefill_batch_rows() > 0).
+    if (any_reading) {
+        const int pb_cap = slot_session(act[0]).prefill_batch_rows();
+        if (pb_cap > 0) {
+            std::vector<int> reading_slots, decoding_slots;
+            reading_slots.reserve(act.size());
+            decoding_slots.reserve(act.size());
+            for (int b : act) {
+                if (!bs[(size_t) b].pend.empty()) reading_slots.push_back(b);
+                else decoding_slots.push_back(b);
+            }
+            std::vector<int> avail(reading_slots.size(), 0);
+            int64_t total_avail = 0;
+            for (size_t i = 0; i < reading_slots.size(); ++i) {
+                const BSlot& sl = bs[(size_t) reading_slots[i]];
+                const int64_t stop_at = sl.pend_root > sl.p ? sl.pend_root : (sl.pend_check > sl.p ? sl.pend_check : -1);
+                int av = (int) sl.pend.size();
+                if (stop_at > sl.p) av = (int) std::min<int64_t>(av, stop_at - sl.p);
+                avail[i] = av;
+                total_avail += av;
+            }
+            static const int ragged_min_rows = [] {
+                const char* e = std::getenv("MISTRAL5_RAGGED_MIN_ROWS");
+                return e && e[0] ? std::max(1, std::atoi(e)) : 32;
+            }();
+            static const int ragged_decode_budget = [] {
+                const char* e = std::getenv("MISTRAL5_RAGGED_DECODE_BUDGET");
+                return e && e[0] ? std::max(64, std::atoi(e)) : 512;
+            }();
+            if (total_avail > ragged_min_rows) {
+                const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, ragged_decode_budget);
+                const size_t nr = reading_slots.size();
+                std::vector<int> alloc(nr, 0);
+                int rem = budget;
+                while (rem > 0) {
+                    int active_r = 0;
+                    for (size_t i = 0; i < nr; ++i)
+                        if (alloc[i] < avail[i]) ++active_r;
+                    if (active_r == 0) break;
+                    const int share = std::max(1, rem / active_r);
+                    for (size_t i = 0; i < nr && rem > 0; ++i) {
+                        if (alloc[i] >= avail[i]) continue;
+                        const int add = std::min({share, avail[i] - alloc[i], rem});
+                        alloc[i] += add;
+                        rem -= add;
+                    }
+                }
+                std::vector<std::vector<int32_t>> tok_bufs;
+                std::vector<basalt::model::ModelSession*> ss;
+                std::vector<basalt::model::PrefillRequest> preqs;
+                std::vector<int> run_slots;
+                tok_bufs.reserve(nr);
+                ss.reserve(nr);
+                preqs.reserve(nr);
+                run_slots.reserve(nr);
+                for (size_t i = 0; i < nr; ++i) {
+                    if (alloc[i] <= 0) continue;
+                    const int b = reading_slots[i];
+                    BSlot& sl = bs[(size_t) b];
+                    const int T = alloc[i];
+                    std::vector<int32_t> tb((size_t) T);
+                    tb[0] = sl.x;
+                    std::copy(sl.pend.begin(), sl.pend.begin() + (T - 1), tb.begin() + 1);
+                    tok_bufs.push_back(std::move(tb));
+                    ss.push_back(&slot_session(b));
+                    basalt::model::PrefillRequest req;
+                    req.tokens = tok_bufs.back().data();
+                    req.n_tokens = T;
+                    req.pos = sl.p;
+                    preqs.push_back(req);
+                    run_slots.push_back(b);
+                }
+                if (!run_slots.empty()) {
+                    const Clock::time_point pt0 = Clock::now();
+                    const basalt::model::Result pr = ss[0]->prefill_batch(ss.data(), preqs.data(), (int) run_slots.size());
+                    const Clock::time_point pt1 = Clock::now();
+                    gap_work_ms += std::chrono::duration<double, std::milli>(pt1 - pt0).count();
+                    if (!pr.ok()) return failed(pr.message);
+                    for (size_t i = 0; i < run_slots.size(); ++i) {
+                        const int b = run_slots[i];
+                        BSlot& sl = bs[(size_t) b];
+                        const int T = preqs[i].n_tokens;
+                        sl.ids.insert(sl.ids.end(), tok_bufs[i].begin(), tok_bufs[i].end());
+                        if (sl.sfx)
+                            for (int j = 0; j < T; ++j) sl.sfx->append(sl.pend[(size_t) j]);
+                        sl.p += T;
+                        sl.x = sl.pend[(size_t) T - 1];
+                        sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
+                        sl.gap_armed = false;
+                        if (auto& first = sl.first_token_timing; first && !first->emitted) {
+                            if (pt0 >= first->last) first->mark(FirstTokenTiming::Other, pt0);
+                            first->mark(FirstTokenTiming::Read, pt1);
+                        }
+                        if (sl.p == sl.pend_root) {
+                            if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
+                                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                                return false;
+                            }
+                            if (!sl.pend.empty()) ckd_finish();
+                            sl.pend_root = -1;
+                            if (auto& first = sl.first_token_timing; first && !first->emitted)
+                                first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+                        }
+                        if (sl.p == sl.pend_check) {
+                            if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
+                                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                                return false;
+                            }
+                            if (!sl.pend.empty()) ckd_finish();
+                            sl.pend_check = -1;
+                            if (auto& first = sl.first_token_timing; first && !first->emitted)
+                                first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+                        }
+                        if (sl.pend.empty()) decoding_slots.push_back(b);
+                    }
+                    if (decoding_slots.empty()) return true;
+                    act = std::move(decoding_slots);
+                    any_reading = false;
+                }
+            }
+        }
+    }
     lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {
         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });

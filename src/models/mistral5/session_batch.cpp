@@ -26,7 +26,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     }
     bool refused = false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
-    if (!prompt_end(err)) return false;
+    if ((m_.tp_size() <= 1 || (m_.tier() && m_.tier()->closed_wanted(0) > 0)) && !prompt_end(err)) return false;
     stale_ = true;   // until the window is in (batch_end)
     if (!settle(r.pos, err)) return false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -71,7 +71,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     if (m_.dwm_loaded() && batch_dwm_any_ && !batch_dwm_all_) {
-        uint8_t* dh = b.row_dwm_h + (size_t) slot * kBatchCap;
+        uint8_t* dh = b.row_dwm_h + (size_t) slot * kTpRowTableCap;
         std::fill(dh, dh + v.w.rows, (uint8_t) 0);
         for (const Seg& sg : segs_) {
             const uint8_t on = sg.s->dwm_on_ ? 1u : 0u;
@@ -136,8 +136,8 @@ void Session::stage_row_kv(int slot, bool mtp) {
         if (m_.tp_sdsa_sharded()) {
             const int Ls = g_.sdsa_layers();
             for (int tr = 0; tr < m_.tp_size(); ++tr) {
-                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kBatchCap;
-                const uint8_t** thi = th + (size_t) Ls * kBatchCap;
+                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kTpRowTableCap;
+                const uint8_t** thi = th + (size_t) Ls * kTpRowTableCap;
                 for (const Seg& sg : segs_)
                     for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
                         for (int l = 0; l < Ls; ++l) {
