@@ -58,6 +58,15 @@ __global__ void patches_kernel(const float* planar, int gx, int gy, int patch, f
     }
 }
 
+__global__ void rms_f32_kernel(const float* x, const float* w, int n, float eps, float* out) {
+    __shared__ float red[32];
+    const float* xr = x + (size_t) blockIdx.x * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    const float inv = rsqrtf(block_sum(ss, red) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) blockIdx.x * n + i] = xr[i] * inv * w[i];
+}
+
 __global__ void rms_bf16_kernel(const float* x, const float* w, int n, float eps, uint16_t* out) {
     __shared__ float red[32];
     const float* xr = x + (size_t) blockIdx.x * n;
@@ -134,6 +143,11 @@ __global__ void gelu_kernel(const float* x, int64_t count, uint16_t* out) {
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream) {
     patches_kernel<<<gx * gy, kThreads, 0, (cudaStream_t) stream>>>(planar, gx, gy, patch, out);
     check("v_patches");
+}
+
+void v_rms_f32(const float* x, const float* w, int rows, int n, float eps, float* out, void* stream) {
+    rms_f32_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    check("v_rms_f32");
 }
 
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream) {

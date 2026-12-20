@@ -624,12 +624,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
+void Session::images_done() { m_.encoder().release(); }
+
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                     model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
-    m_.end_extra_prefill_lanes(true);
-    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    const bool same_dev = (enc.device() == m_.device());
+    if (same_dev) {
+        m_.end_extra_prefill_lanes(true);
+        if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    }
     const int E = g_.n_embd;
     std::vector<float> brk((size_t) E), end((size_t) E);
     std::vector<uint16_t> raw((size_t) E);
@@ -647,14 +652,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
-    // and maps again after it (idea from #3055 by fortun8te)
+    // the encoder's buffers: when running on the main card, take what is free above the tier's floor, else lend slots
+    // from the tier and map them back after the encode (idea from #3055 by fortun8te). When resident on a peer card
+    // (e.g. RTX 3090), the peer's reserve covers the transient workspace without disturbing the main card or prompt lanes.
     std::string err;
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = same_dev ? m_.tier() : nullptr;
     const uint64_t room = enc.region_bytes();
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const bool lend = tier && free_b < tier->free_floor() + room;
+    bool lend = false;
+    if (same_dev) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+        lend = tier && free_b < tier->free_floor() + room;
+    }
     if (lend) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)

@@ -23,7 +23,7 @@ from serve.util.console import tagged
 # starts a fresh one.
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
-VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
+VISION_CACHE_BYTES = int(os.environ.get("BASALT_VISION_CACHE_MIB", "8192")) << 20   # default 8 GiB RAM/disk LRU
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode

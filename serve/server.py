@@ -465,7 +465,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
-                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
+                media_cache = bool(a.media_cache) or os.environ.get("BASALT_MEDIA_CACHE", "0") == "1"
+                vision = EngineVision({**cfg["vision"], "media_cache": media_cache})
             else:
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:

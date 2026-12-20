@@ -70,6 +70,28 @@ bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
     return false;
 }
 
+struct DeviceGuard {
+    int prev = -1;
+    bool switched = false;
+    explicit DeviceGuard(int target) {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prev = -1;
+            return;
+        }
+        if (prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void) cudaGetLastError();
+        }
+    }
+    ~DeviceGuard() {
+        if (switched && prev >= 0) {
+            if (cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+};
+
 }  // namespace
 
 ImagePlan plan_image(int w, int h, int image_size) {
@@ -132,10 +154,49 @@ struct ImageEncoder::Impl {
     LayerSlices ls;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
-    uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
+    uint8_t* host = nullptr;   // page-locked: globals then every layer's slices (freed when resident)
     uint64_t host_bytes = 0;
+    int dev = -1;
+    bool resident = false;
+    uint8_t* dev_weights = nullptr;
+    cublasHandle_t blas = nullptr;
+    cudaStream_t s = nullptr;
+    cudaStream_t cs = nullptr;
+    cudaEvent_t ready[2] = {}, freed[2] = {};
+    uint8_t* work_base = nullptr;
+    uint64_t work_bytes = 0;
+
+    void release_workspace() {
+        DeviceGuard dg(dev);
+        if (s) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) (void) cudaGetLastError();
+        }
+        if (work_base) {
+            if (cudaFree(work_base) != cudaSuccess) (void) cudaGetLastError();
+            work_base = nullptr;
+            work_bytes = 0;
+        }
+    }
 
     ~Impl() {
+        {
+            DeviceGuard dg(dev);
+            if (s) {
+                if (cudaStreamSynchronize(s) != cudaSuccess) (void) cudaGetLastError();
+            }
+            if (cs) {
+                if (cudaStreamSynchronize(cs) != cudaSuccess) (void) cudaGetLastError();
+            }
+            if (blas) cublasDestroy(blas);
+            for (int i = 0; i < 2; ++i) {
+                if (ready[i]) cudaEventDestroy(ready[i]);
+                if (freed[i]) cudaEventDestroy(freed[i]);
+            }
+            if (s) cudaStreamDestroy(s);
+            if (cs) cudaStreamDestroy(cs);
+            if (work_base) cudaFree(work_base);
+            if (dev_weights) cudaFree(dev_weights);
+        }
         if (host) cudaFreeHost(host);
     }
     int max_patches() const {
@@ -153,7 +214,7 @@ struct ImageEncoder::Impl {
         void* ws;
         uint64_t bytes;
     };
-    Region carve(uint8_t* base, int n) const {
+    Region carve_impl(uint8_t* base, int n, bool is_resident) const {
         Region r{};
         uint64_t o = 0;
         auto take = [&](uint64_t b) {
@@ -170,23 +231,39 @@ struct ImageEncoder::Impl {
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
         r.big = take(r.big_bytes);
-        r.globals = take(g_bytes);
-        r.layer[0] = take(ls.bytes);
-        r.layer[1] = take(ls.bytes);
+        if (is_resident) {
+            r.globals = dev_weights;
+            r.layer[0] = nullptr;
+            r.layer[1] = nullptr;
+        } else {
+            r.globals = take(g_bytes);
+            r.layer[0] = take(ls.bytes);
+            r.layer[1] = take(ls.bytes);
+        }
         r.ws = take(kCublasWorkspace);
         r.bytes = o;
         return r;
     }
+    Region carve(uint8_t* base, int n) const { return carve_impl(base, n, resident); }
+    uint64_t carve_resident_bytes(int n) const { return carve_impl(nullptr, n, true).bytes; }
 };
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
+int ImageEncoder::device() const { return impl_ ? impl_->dev : -1; }
+
+bool ImageEncoder::resident() const { return impl_ && impl_->resident; }
+
+void ImageEncoder::release() {
+    if (impl_) impl_->release_workspace();
+}
+
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
+bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int resident_dev) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
@@ -278,6 +355,35 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
             !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
             return false;
     }
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cur_dev = 0;
+    }
+    m->dev = cur_dev;
+    if (resident_dev >= 0) {
+        DeviceGuard dg(resident_dev);
+        size_t free_b = 0, total_b = 0;
+        const uint64_t ws_need = m->carve_resident_bytes(m->max_patches());
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b >= m->host_bytes + ws_need + (512ull << 20)) {
+            if (cudaMalloc((void**) &m->dev_weights, m->host_bytes) == cudaSuccess &&
+                cudaMemcpy(m->dev_weights, m->host, m->host_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                cudaFreeHost(m->host);
+                m->host = nullptr;
+                m->resident = true;
+                m->dev = resident_dev;
+            } else {
+                (void) cudaGetLastError();
+                if (m->dev_weights) {
+                    cudaFree(m->dev_weights);
+                    m->dev_weights = nullptr;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     impl_ = std::move(m);
     return true;
 }
@@ -318,30 +424,49 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
 }
 
 bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
-    const Impl& m = *impl_;
+    Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
     if (p.cols < 1 || p.rows < 1 || n > m.max_patches() || planar.size() != (size_t) 3 * p.w() * p.h()) {
         err = "a picture outside the encoder's plan";
         return false;
     }
+    DeviceGuard dg(m.dev);
+    bool ok = true;
+    if (!m.s) ok = cuda_ok(cudaStreamCreateWithFlags(&m.s, cudaStreamNonBlocking), "stream", err);
+    if (!m.resident) {
+        if (ok && !m.cs) ok = cuda_ok(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking), "stream", err);
+        for (int i = 0; ok && i < 2; ++i) {
+            if (!m.ready[i])
+                ok = cuda_ok(cudaEventCreateWithFlags(&m.ready[i], cudaEventDisableTiming), "event", err);
+            if (ok && !m.freed[i])
+                ok = cuda_ok(cudaEventCreateWithFlags(&m.freed[i], cudaEventDisableTiming), "event", err);
+        }
+    }
+    if (ok && !m.blas) {
+        ok = blas_ok(cublasCreate(&m.blas), "cublasCreate", err);
+        if (ok) {
+            cublasSetStream(m.blas, m.s);
+            cublasSetMathMode(m.blas, CUBLAS_DEFAULT_MATH);
+        }
+    }
     Impl::Region r = m.carve(nullptr, n);
-    uint8_t* base = nullptr;
-    cudaStream_t s = nullptr, cs = nullptr;
-    cudaEvent_t ready[2] = {}, freed[2] = {};
-    cublasHandle_t blas = nullptr;
-    bool ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
-    for (int i = 0; ok && i < 2; ++i)
-        ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
-             cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
-    ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
+    if (ok && m.work_bytes < r.bytes) {
+        if (m.s) (void) cudaStreamSynchronize(m.s);
+        if (m.work_base) {
+            (void) cudaFree(m.work_base);
+            m.work_base = nullptr;
+            m.work_bytes = 0;
+        }
+        ok = cuda_ok(cudaMalloc((void**) &m.work_base, r.bytes), "the encoder's buffers", err);
+        if (ok) m.work_bytes = r.bytes;
+    }
+    cudaStream_t s = m.s, cs = m.cs;
+    cublasHandle_t blas = m.blas;
     if (ok) {
-        r = m.carve(base, n);
+        r = m.carve(m.work_base, n);
         cublasSetStream(blas, s);
         cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
@@ -351,19 +476,22 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                           accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
     };
-    const uint8_t* host_layers = m.host + m.g_bytes;
+    const uint8_t* host_layers = m.host ? m.host + m.g_bytes : nullptr;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int b = l & 1;
-        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
+        if (l >= 2) cudaStreamWaitEvent(cs, m.freed[b], 0);
         ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes,
                                            cudaMemcpyHostToDevice, cs), "streaming a layer", err);
-        cudaEventRecord(ready[b], cs);
+        cudaEventRecord(m.ready[b], cs);
     };
     try {
         if (ok) {
-            ok = cuda_ok(cudaMemcpyAsync(r.globals, m.host, m.g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err);
-            if (m.layers > 0) fetch(0);
-            if (m.layers > 1) fetch(1);
+            if (!m.resident) {
+                ok = cuda_ok(cudaMemcpyAsync(r.globals, m.host, m.g_bytes, cudaMemcpyHostToDevice, s),
+                             "the encoder's weights", err);
+                if (m.layers > 0) fetch(0);
+                if (m.layers > 1) fetch(1);
+            }
             // the patches: planar in the big buffer's second half, its rows in the first
             float* rowsf = (float*) r.big;
             float* pl = rowsf + (size_t) n * pp;
@@ -373,12 +501,17 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                             rowsf, CUDA_R_32F, pp, &zero, pl, CUDA_R_32F, W, CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT),
                                "the patch embedding", err);
-            if (ok) kernels::rms_norm_rows(pl, (const float*) (r.globals + m.g_ln_pre), r.x, n, W, m.eps, s);
+            if (ok) v_rms_f32(pl, (const float*) (r.globals + m.g_ln_pre), n, W, m.eps, r.x, s);
         }
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
-            cudaStreamWaitEvent(s, ready[b], 0);
-            const uint8_t* L = r.layer[b];
+            const uint8_t* L = nullptr;
+            if (m.resident) {
+                L = m.dev_weights + m.g_bytes + (uint64_t) l * m.ls.bytes;
+            } else {
+                cudaStreamWaitEvent(s, m.ready[b], 0);
+                L = r.layer[b];
+            }
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
@@ -413,8 +546,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            cudaEventRecord(freed[b], s);
-            if (ok && l + 2 < m.layers) fetch(l + 2);
+            if (!m.resident) {
+                cudaEventRecord(m.freed[b], s);
+                if (ok && l + 2 < m.layers) fetch(l + 2);
+            }
         }
         if (ok) {
             // the 2x2 merge, then the adapter: gelu(x . in^T) . out^T
@@ -434,16 +569,11 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         err = e.what();
         ok = false;
     }
-    if (s) cudaStreamSynchronize(s);
-    if (cs) cudaStreamSynchronize(cs);
-    if (blas) cublasDestroy(blas);
-    for (int i = 0; i < 2; ++i) {
-        if (ready[i]) cudaEventDestroy(ready[i]);
-        if (freed[i]) cudaEventDestroy(freed[i]);
+    if (!ok) {
+        if (s) (void) cudaStreamSynchronize(s);
+        if (cs) (void) cudaStreamSynchronize(cs);
+        (void) cudaGetLastError();
     }
-    if (s) cudaStreamDestroy(s);
-    if (cs) cudaStreamDestroy(cs);
-    if (base) cudaFree(base);
     return ok;
 }
 

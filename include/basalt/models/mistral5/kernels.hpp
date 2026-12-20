@@ -383,6 +383,8 @@ void sdsa_attend_split_partial(const float* q, int64_t ld_q, const int32_t* pos,
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
+/// rms(x[r]) * w (eps) to fp32: x [rows][n] fp32, out [rows][n] fp32.
+void v_rms_f32(const float* x, const float* w, int rows, int n, float eps, float* out, void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
 /// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary

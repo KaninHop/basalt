@@ -87,6 +87,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/expert_plan.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/models/mistral5/kernels/peer_prefill.cu   # peer prefill owner filter / local map / BF16 partial sum
+    src/models/mistral5/kernels/vision.cu         # image encoder kernels when resident on an Ampere peer card
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu

@@ -1009,12 +1009,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+    // [vision] the encoder's weights: resident on a non-TP peer GPU (e.g. RTX 3090) when available,
+    // else staged in page-locked RAM and streamed layer-by-layer onto the main GPU.
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+        int vision_dev = -1;
+        if (const char* env = std::getenv("MISTRAL5_VISION_DEVICE")) {
+            if (std::strcmp(env, "ram") == 0 || std::strcmp(env, "-1") == 0) {
+                vision_dev = -1;
+            } else if (std::strcmp(env, "auto") == 0) {
+                if (tp_size_ > 1 && req.gpus.cards.size() > (size_t) tp_size_)
+                    vision_dev = req.gpus.cards[(size_t) tp_size_].device;
+            } else {
+                const int d = std::atoi(env);
+                int dev_cnt = 0;
+                if (d >= 0 && cudaGetDeviceCount(&dev_cnt) == cudaSuccess && d < dev_cnt) vision_dev = d;
+                else (void) cudaGetLastError();
+            }
+        } else if (tp_size_ > 1 && req.gpus.cards.size() > (size_t) tp_size_) {
+            vision_dev = req.gpus.cards[(size_t) tp_size_].device;
+        }
+        if (!vis_.stage(pack_, fd_, err, vision_dev)) return fail("vision: " + err);
+        if (vis_.resident()) {
+            basalt::log::info("basalt mistral5",
+                              "image encoder: %.2f GiB resident on GPU %d (BF16), workspace %.2f GiB while encoding",
+                              (double) vis_.weights_bytes() / (double) kGiB, vis_.device(),
+                              (double) vis_.region_bytes() / (double) kGiB);
+        } else {
+            basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+                              "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+        }
     }
 
     // the context: what the weights leave, less the card's spare
@@ -1155,6 +1179,15 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
             s.peer_reserves_mib[c] += 512;
         }
         s.peer_prefill_reserve_bytes = 640ull << 20;
+        if (vis_.resident() && vis_.device() != device_) {
+            const int min_vis_mib = (int) ((vis_.region_bytes() + (128ull << 20) + kMiB - 1) / kMiB);
+            const int prefill_mib = (int) (s.peer_prefill_reserve_bytes >> 20);
+            for (size_t c = 0; c + 1 < req.gpus.cards.size() && c < s.peer_reserves_mib.size(); ++c) {
+                if (req.gpus.cards[c + 1].device == vis_.device() && s.peer_reserves_mib[c] + prefill_mib < min_vis_mib) {
+                    s.peer_reserves_mib[c] = min_vis_mib - prefill_mib;
+                }
+            }
+        }
         basalt::log::info(s.area.c_str(),
                           "TP=%d%s: adding %d MiB scratch/GDP/KV reserve + %llu MiB prefill headroom per TP peer card",
                           tp_size_, tp_sdsa_sharded_ ? " Split-KV" : "", tp_peer_extra_mib,
@@ -1248,7 +1281,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::tp_max_chunk()) +
                                            (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
                                            2ull * (uint64_t) non_sm120_experts * slot;
-        const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
+        const uint64_t vision_room = (vis_.staged() && vis_.device() == device_) ? vis_.region_bytes() + (64ull << 20) : 0ull;
         const uint64_t transient_room = std::max(prompt_chunk_room, vision_room);
         const uint64_t base_r0_cells = tp_sdsa_sharded_
                                            ? (sdsa_cell_bytes(g, kv_) * (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_) +
@@ -1324,7 +1357,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const uint64_t prompt_base = PromptPath::reserve_bytes(pack_.geo, ctx_, chunk) +
                                      (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
                                      2ull * (uint64_t) max_off * stage_slot_;
-        const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
+        const uint64_t vision_room = (vis_.staged() && vis_.device() == device_) ? vis_.region_bytes() + (64ull << 20) : 0ull;
         prompt_reserve_bytes_ = std::max(prompt_base, vision_room);
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");

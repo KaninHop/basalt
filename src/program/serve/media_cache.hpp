@@ -3,12 +3,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <list>
 #include <random>
 #include <string>
 #include <utility>
 
 namespace basalt::program::serve {
+
+inline size_t default_media_cache_budget() {
+    if (const char* env = std::getenv("BASALT_MEDIA_CACHE_MIB")) {
+        const long long mib = std::atoll(env);
+        if (mib > 0) return (size_t) mib << 20;
+    }
+    return 8192ull << 20;
+}
 
 // A block owns shared immutable float rows and the metadata needed to read them.
 // A request keeps its ownership even when the cache evicts the handle.
@@ -21,7 +30,7 @@ class MediaCache {
     uint64_t serial_ = 0;
     std::string epoch_;
 public:
-    explicit MediaCache(size_t budget = 256ull << 20) : budget_(budget) {}
+    explicit MediaCache(size_t budget = default_media_cache_budget()) : budget_(budget) {}
 
     std::string put(Block block) {
         const size_t bytes = block.rows->size() * sizeof(float);

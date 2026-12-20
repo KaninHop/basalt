@@ -43,11 +43,16 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err);
+    /// Stages the pack's v.* tensors (read from `fd`). When `resident_dev >= 0` and VRAM allows,
+    /// keeps the BF16 weights resident on that CUDA device instead of streaming from pinned RAM.
+    bool stage(const Pack& pack, int fd, std::string& err, int resident_dev = -1);
     bool staged() const { return impl_ != nullptr; }
+    int device() const;
+    bool resident() const;
+    /// Releases transient batch activation workspace while preserving resident weights and cuBLAS handle.
+    void release();
     uint64_t weights_bytes() const;
-    /// The device bytes an encode of the largest picture takes.
+    /// The device bytes an encode of the largest picture takes (workspace only when resident).
     uint64_t region_bytes() const;
 
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
