@@ -5,6 +5,7 @@
 #include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -96,6 +97,62 @@ __global__ void init_f32_add_bf16_kernel(const float* __restrict__ local, const 
     if (extra) a = add_f4(a, reinterpret_cast<const float4*>(extra)[i]);
     const float4 v = add_f4(a, bf16x4_to_f4(reinterpret_cast<const uint2*>(src_bf16)[i]));
     reinterpret_cast<uint2*>(out_bf16)[i] = f4_to_bf16x4(v);
+}
+
+// Half-warp (16-element block) Q8-16 P2P Ring AllReduce kernels (1.125 B/elem vs 2.0 B/elem BF16 = -43.75% PCIe traffic).
+__device__ __forceinline__ int8_t q8_16_quant_halfwarp(float v, int lane, __half& out_hs) {
+    float amax = fabsf(v);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 16));
+    const __half hs = __float2half(amax * (1.0f / 127.0f));
+    const float sc = __half2float(hs);
+    const float inv = sc > 0.f ? (1.0f / sc) : 0.f;
+    int qi = __float2int_rn(v * inv);
+    qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+    out_hs = hs;
+    return (int8_t) qi;
+}
+
+__global__ void pack_f32_to_q8_16_kernel(const float* __restrict__ local, const float* __restrict__ extra,
+                                         int8_t* __restrict__ dst_q, __half* __restrict__ dst_s, int64_t n_blocks) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 4;
+    if (blk >= n_blocks) return;
+    const int lane = (int) (tid & 15);
+    const int64_t idx = (blk << 4) + lane;
+    float v = local[idx];
+    if (extra) v += extra[idx];
+    __half hs;
+    dst_q[idx] = q8_16_quant_halfwarp(v, lane, hs);
+    if (lane == 0) dst_s[blk] = hs;
+}
+
+__global__ void add_f32_q8_16_kernel(const float* __restrict__ local, const float* __restrict__ extra,
+                                     const int8_t* __restrict__ recv_q, const __half* __restrict__ recv_s,
+                                     int8_t* __restrict__ out_q, __half* __restrict__ out_s, int64_t n_blocks) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 4;
+    if (blk >= n_blocks) return;
+    const int lane = (int) (tid & 15);
+    const int64_t idx = (blk << 4) + lane;
+    float v = local[idx];
+    if (extra) v += extra[idx];
+    v += (float) recv_q[idx] * __half2float(recv_s[blk]);
+    __half hs;
+    out_q[idx] = q8_16_quant_halfwarp(v, lane, hs);
+    if (lane == 0) out_s[blk] = hs;
+}
+
+__global__ void unpack_q8_16_to_f32_kernel(const int8_t* __restrict__ src_q, const __half* __restrict__ src_s,
+                                           float* __restrict__ out, int64_t n_blocks) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 4;
+    if (blk >= n_blocks) return;
+    const int lane = (int) (tid & 15);
+    const int64_t idx = (blk << 4) + lane;
+    out[idx] = (float) src_q[idx] * __half2float(src_s[blk]);
 }
 
 struct TablePtrs {
@@ -357,6 +414,10 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
         const char* e = std::getenv("MISTRAL5_TP_RING_PUSH");
         return e && std::atoi(e) != 0;
     }();
+    static const bool ar_q8 = []() {
+        const char* e = std::getenv("MISTRAL5_TP_AR_Q8");
+        return !e || std::atoi(e) != 0;
+    }();
 
     int prev = 0;
     cudaGetDevice(&prev);
@@ -364,6 +425,110 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
 
     for (int64_t off = 0; off < n; off += slice_floats) {
         const int64_t len = std::min<int64_t>(slice_floats, n - off);
+        const bool use_q8 = ar_q8 && !ring_push && (len & 127) == 0 && len >= 128ll * N;
+        if (use_q8) {
+            int64_t c_off[kMaxRanks + 1];
+            int64_t b_off[kMaxRanks + 1];
+            c_off[0] = 0;
+            for (int c = 1; c < N; ++c) c_off[c] = ((len * c / N) >> 7) << 7;
+            c_off[N] = len;
+            for (int c = 0; c <= N; ++c) b_off[c] = (c_off[c] * 9) >> 3;
+
+            // Pack each 128-float-aligned chunk into [int8 q[clen] | fp16 s[clen/16]].
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(dev_[r]);
+                const cudaStream_t st = (cudaStream_t) streams[r];
+                if (off > 0 || large_used_) {
+                    for (int p = 0; p < N; ++p)
+                        if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ldone_[p], 0);
+                }
+                uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]);
+                for (int c = 0; c < N; ++c) {
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    const int64_t cblks = clen >> 4;
+                    const unsigned blocks = (unsigned) ((cblks + 15) / 16);
+                    int8_t* dq = reinterpret_cast<int8_t*>(sbase + b_off[c]);
+                    __half* ds = reinterpret_cast<__half*>(sbase + b_off[c] + clen);
+                    pack_f32_to_q8_16_kernel<<<blocks, 256, 0, st>>>(
+                        local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr, dq, ds, cblks);
+                }
+                cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+            }
+
+            // Phase 1: Ring Reduce-Scatter (N - 1 steps, pull).
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int src_r = (r + N - 1) % N;
+                    const int c = (r - 1 - s + 2 * N) % N;
+                    const int64_t bo = b_off[c], cbytes = b_off[c + 1] - bo;
+                    if (cbytes <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_recv_[r]) + bo, dev_[r],
+                                        reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
+                                        (size_t) cbytes, st);
+                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                }
+                for (int r = 0; r < N; ++r) {
+                    const int c = (r - 1 - s + 2 * N) % N;
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co, bo = b_off[c];
+                    if (clen <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    const int64_t cblks = clen >> 4;
+                    const unsigned blocks = (unsigned) ((cblks + 15) / 16);
+                    uint8_t* rbase = reinterpret_cast<uint8_t*>(large_recv_[r]) + bo;
+                    uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]) + bo;
+                    add_f32_q8_16_kernel<<<blocks, 256, 0, st>>>(
+                        local[r] + off + co, extra && extra[r] ? extra[r] + off + co : nullptr,
+                        reinterpret_cast<const int8_t*>(rbase), reinterpret_cast<const __half*>(rbase + clen),
+                        reinterpret_cast<int8_t*>(sbase), reinterpret_cast<__half*>(sbase + clen), cblks);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], st);
+                }
+            }
+
+            // Phase 2: Ring All-Gather (N - 1 steps, pull).
+            for (int s = 0; s < N - 1; ++s) {
+                for (int r = 0; r < N; ++r) {
+                    const int src_r = (r + N - 1) % N;
+                    const int c = (r - s + 2 * N) % N;
+                    const int64_t bo = b_off[c], cbytes = b_off[c + 1] - bo;
+                    if (cbytes <= 0) continue;
+                    cudaSetDevice(dev_[r]);
+                    const cudaStream_t st = (cudaStream_t) streams[r];
+                    cudaStreamWaitEvent(st, (cudaEvent_t) ev_lready_[src_r], 0);
+                    cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_send_[r]) + bo, dev_[r],
+                                        reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
+                                        (size_t) cbytes, st);
+                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+                }
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(dev_[r]);
+                    cudaEventRecord((cudaEvent_t) ev_lready_[r], (cudaStream_t) streams[r]);
+                }
+            }
+
+            // Unpack all Q8-16 chunks into FP32 out[r] + off.
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(dev_[r]);
+                const cudaStream_t st = (cudaStream_t) streams[r];
+                uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]);
+                for (int c = 0; c < N; ++c) {
+                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
+                    if (clen <= 0) continue;
+                    const int64_t cblks = clen >> 4;
+                    const unsigned blocks = (unsigned) ((cblks + 15) / 16);
+                    unpack_q8_16_to_f32_kernel<<<blocks, 256, 0, st>>>(
+                        reinterpret_cast<const int8_t*>(sbase + b_off[c]),
+                        reinterpret_cast<const __half*>(sbase + b_off[c] + clen), out[r] + off + co, cblks);
+                }
+                cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
+            }
+            large_used_ = true;
+            continue;
+        }
         // Split slice into N sub-chunks aligned to 4 floats.
         int64_t c_off[kMaxRanks + 1];
         c_off[0] = 0;
@@ -966,6 +1131,9 @@ void TpAllReduce::warm_kernels() {
         (void) cudaFuncGetAttributes(&fa, pack_f32_to_bf16_kernel);
         (void) cudaFuncGetAttributes(&fa, unpack_bf16_to_f32_kernel);
         (void) cudaFuncGetAttributes(&fa, init_f32_add_bf16_kernel);
+        (void) cudaFuncGetAttributes(&fa, pack_f32_to_q8_16_kernel);
+        (void) cudaFuncGetAttributes(&fa, add_f32_q8_16_kernel);
+        (void) cudaFuncGetAttributes(&fa, unpack_q8_16_to_f32_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_gather_2d_pull_kernel);
         (void) cudaFuncGetAttributes(&fa, gather_table_rows_p2p_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_ag_push_q_iq_kernel);
