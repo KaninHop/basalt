@@ -163,6 +163,14 @@ __global__ void gather_q8_kernel(const uint4* __restrict__ src, int64_t src_rows
     if (idx < rows * kWords) gather_q8_stage(src, src_rows, ids, dst, rows, blockIdx.y, idx);
 }
 
+__global__ void gather_q8_bounded_kernel(const uint4* __restrict__ src, int64_t src_rows, const int32_t* __restrict__ ids,
+                                         const int32_t* __restrict__ n_rows_dev, uint4* __restrict__ dst, int64_t rows) {
+    constexpr int64_t kWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n_live = n_rows_dev != nullptr ? (int64_t) *n_rows_dev : rows;
+    if (idx < rows * kWords && (idx / kWords) < n_live) gather_q8_stage(src, src_rows, ids, dst, rows, blockIdx.y, idx);
+}
+
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 // f(std::integral_constant<ggml_type, t>) for a type `supported` names.
@@ -359,6 +367,14 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
+void relu2_clamped_quantize(const float* x, void* xq, int d_type, int64_t rows, const int32_t* n_rows_dev,
+                            int64_t n_ff, float cap, void* stream) {
+    if (rows <= 0) return;
+    relu2_clamped_quantize_mmq_q8_1_cuda(x, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, n_rows_dev, cap,
+                                         (cudaStream_t) stream);
+    ck(cudaGetLastError(), "relu2_clamped_quantize");
+}
+
 void load(int t, int64_t w_rows, bool pointer_weights) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
     with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights); });
@@ -466,6 +482,18 @@ void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, 
     gather_q8_kernel<<<dim3((unsigned) ((col_words + 255) / 256), (unsigned) kb), 256, 0, (cudaStream_t) stream>>>(
         (const uint4*) xq, src_rows, ids, (uint4*) dst, rows);
     ck(cudaGetLastError(), "gather_q8");
+}
+
+void gather_q8_bounded(const void* xq, int64_t src_rows, const int32_t* ids, const int32_t* n_rows_dev,
+                       void* dst, int64_t rows, int64_t cols, void* stream) {
+    if (rows <= 0) return;
+    static_assert(sizeof(block_q8_1_mmq) % sizeof(uint4) == 0, "q8_1 blocks are whole 16-byte words");
+    constexpr int64_t kWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+    const int64_t kb = pad512(cols) / (4 * QK8_1);
+    const int64_t col_words = rows * kWords;
+    gather_q8_bounded_kernel<<<dim3((unsigned) ((col_words + 255) / 256), (unsigned) kb), 256, 0, (cudaStream_t) stream>>>(
+        (const uint4*) xq, src_rows, ids, n_rows_dev, (uint4*) dst, rows);
+    ck(cudaGetLastError(), "gather_q8_bounded");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

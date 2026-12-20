@@ -23,6 +23,8 @@ public:
     ~PeerDirect();
     /// The layers 0 .. layers() - 1 go card to card.
     int layers() const;
+    /// True when peer card `card` (index into tier.peers()) runs card to card.
+    bool owns_card(int card) const;
     /// The widest window (rows) that goes card to card.
     int rows() const;
     /// The peer card's blob of (layer, e), null when it does not hold the expert (or the main card does); true when that changed.

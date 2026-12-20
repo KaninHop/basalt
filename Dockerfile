@@ -39,6 +39,7 @@ FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
+ARG PEER_AMPERE=OFF
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -50,7 +51,7 @@ COPY . /opt/basalt/
 
 # The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" -DPEER_AMPERE="${PEER_AMPERE}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)"
 

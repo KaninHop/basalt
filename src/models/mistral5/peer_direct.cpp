@@ -74,7 +74,8 @@ struct PeerDirect::Impl {
     // Split homes (the tier's PeerSplit): every card holds a share of every layer's experts, so every card runs a chain in every
     // layer and each expert is computed by the card that holds it.
     std::vector<int8_t> cur_card;            // [layer * E + e] the card holding the expert (as set)
-    std::vector<int> home_of;                // [layer] the layer's prompt-share card: its chain's flag rises first
+    std::vector<int> home_of;                // [layer] the layer's prompt-share side index (-1: non-P2P)
+    std::vector<int> card_to_side;           // [tier peer index] index into sides (-1: non-P2P)
     std::vector<Side> sides;
     // the thread that queues the chains of a window: one request at a time
     std::thread th;
@@ -133,10 +134,10 @@ struct PeerDirect::Impl {
     // the cards that take part in the layer, its home first (it has the heavier chain: its flag rises first)
     std::vector<size_t> order(int l) const {
         std::vector<size_t> o;
-        const size_t h = (size_t) home_of[(size_t) l];
-        if (active(h, l)) o.push_back(h);
+        const int h = home_of[(size_t) l];
+        if (h >= 0 && active((size_t) h, l)) o.push_back((size_t) h);
         for (size_t i = 0; i < sides.size(); ++i)
-            if (i != h && active(i, l)) o.push_back(i);
+            if ((int) i != h && active(i, l)) o.push_back(i);
         return o;
     }
     // the position among them
@@ -360,46 +361,62 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         why = "no current card";
         return nullptr;
     }
-    p.sides.resize(peers.size());
-    for (size_t c = 0; c < peers.size(); ++c) p.sides[c].dev = peers[c]->device();
-    p.home_of.assign((size_t) p.n_moe, 0);
+    p.card_to_side.assign(peers.size(), -1);
+    for (size_t c = 0; c < peers.size(); ++c) {
+        const int dev = peers[c]->device();
+        int a = 0, b = 0;
+        if (cudaDeviceCanAccessPeer(&a, p.main_dev, dev) != cudaSuccess || cudaDeviceCanAccessPeer(&b, dev, p.main_dev) != cudaSuccess ||
+            !a || !b) {
+            (void) cudaGetLastError();
+            basalt::log::info("basalt mistral5", "peer exchange: card %d has no bidirectional P2P with card %d; using host doorbell for it",
+                              dev, p.main_dev);
+            continue;
+        }
+        bool peer_ok = true;
+        const int ways[2][2] = {{p.main_dev, dev}, {dev, p.main_dev}};
+        for (const auto& way : ways) {
+            core::OnDevice on(way[0]);
+            const cudaError_t ce = cudaDeviceEnablePeerAccess(way[1], 0);
+            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                peer_ok = false;
+                break;
+            }
+            (void) cudaGetLastError();
+        }
+        if (!peer_ok) {
+            basalt::log::info("basalt mistral5", "peer exchange: peer access refused between cards %d and %d; using host doorbell for card %d",
+                              p.main_dev, dev, dev);
+            continue;
+        }
+        Impl::Side s;
+        s.dev = dev;
+        p.card_to_side[c] = (int) p.sides.size();
+        p.sides.push_back(std::move(s));
+    }
+    if (p.sides.empty()) {
+        why = "no peer card can reach the main card";
+        return nullptr;
+    }
+    p.home_of.assign((size_t) p.n_moe, -1);
     for (int l = 0; l < p.n_moe; ++l) {
         const int c = tier.peer_card_index(l);
         if (c < 0 || (size_t) c >= peers.size()) {
             why = "layer " + std::to_string(l) + " has no second card";
             return nullptr;
         }
-        p.home_of[(size_t) l] = c;
-        p.sides[(size_t) c].layers.push_back(l);
+        const int si = p.card_to_side[(size_t) c];
+        p.home_of[(size_t) l] = si;
+        if (si >= 0) p.sides[(size_t) si].layers.push_back(l);
     }
-    if (tier.peer_split().on()) {   // every card holds a share of every layer: every layer runs a chain on each of them
-        if (peers.size() > (size_t) kPeerMaxSides) {
+    if (tier.peer_split().on()) {   // every card holds a share of every layer: every layer runs a chain on each P2P card
+        if (p.sides.size() > (size_t) kPeerMaxSides) {
             why = "more than " + std::to_string(kPeerMaxSides) + " second cards share a layer";
             return nullptr;
         }
         for (Impl::Side& s : p.sides) {
             s.layers.resize((size_t) p.n_moe);
             for (int l = 0; l < p.n_moe; ++l) s.layers[(size_t) l] = l;
-        }
-    }
-    for (Impl::Side& s : p.sides) {
-        int a = 0, b = 0;
-        if (cudaDeviceCanAccessPeer(&a, p.main_dev, s.dev) != cudaSuccess || cudaDeviceCanAccessPeer(&b, s.dev, p.main_dev) != cudaSuccess ||
-            !a || !b) {
-            (void) cudaGetLastError();
-            why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
-            return nullptr;
-        }
-        const int ways[2][2] = {{p.main_dev, s.dev}, {s.dev, p.main_dev}};
-        for (const auto& way : ways) {
-            core::OnDevice on(way[0]);
-            const cudaError_t ce = cudaDeviceEnablePeerAccess(way[1], 0);
-            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
-                (void) cudaGetLastError();
-                why = "peer access refused";
-                return nullptr;
-            }
-            (void) cudaGetLastError();
         }
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
@@ -492,20 +509,26 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         }
     }
     p.th = std::thread([&p] { p.run(); });
-    basalt::log::info("basalt mistral5", "peer exchange: %d layers' pairs on %zu second card%s go card to card (windows of 1..%d rows)",
-                      p.n_moe, p.sides.size(), p.sides.size() == 1 ? "" : "s", p.rcap);
+    basalt::log::info("basalt mistral5", "peer exchange: %d layers' pairs on %zu of %zu second card%s go card to card (windows of 1..%d rows)",
+                      p.n_moe, p.sides.size(), peers.size(), peers.size() == 1 ? "" : "s", p.rcap);
     return out;
+}
+
+bool PeerDirect::owns_card(int card) const {
+    return card >= 0 && (size_t) card < impl_->card_to_side.size() && impl_->card_to_side[(size_t) card] >= 0;
 }
 
 bool PeerDirect::set(int layer, int e, int card, const uint8_t* blob) {
     Impl& p = *impl_;
     if (layer < 0 || layer >= p.n_moe) return false;
     const size_t i = (size_t) layer * p.E + e;
-    const unsigned long long a = (unsigned long long) blob;
-    if (blob != nullptr && (card < 0 || (size_t) card >= p.sides.size())) return false;
-    if (p.cur_ptab[i] == a) return false;
+    if (blob != nullptr && (card < 0 || (size_t) card >= p.card_to_side.size())) return false;
+    const int si = blob != nullptr ? p.card_to_side[(size_t) card] : -1;
+    const unsigned long long a = si >= 0 ? (unsigned long long) blob : 0ull;
+    const int8_t c_val = (int8_t) (si >= 0 ? si : 0);
+    if (p.cur_ptab[i] == a && p.cur_card[i] == c_val) return false;
     p.cur_ptab[i] = a;
-    p.cur_card[i] = (int8_t) (blob != nullptr ? card : 0);
+    p.cur_card[i] = c_val;
     p.dirty = true;
     return true;
 }

@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -48,6 +49,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st);
 void filter_owner_ids(const int32_t* ids, const uint8_t* owner, uint8_t owner_id, int32_t* out, int pairs, void* stream);
+void map_local_ids(const int32_t* ids, const int16_t* local_map, int32_t* out, int pairs, void* stream);
 void weighted_sum_masked(const float* e, const float* w, const int32_t* ids, int rows, int k, int width, float* part,
                          void* stream);
 void weighted_sum_masked_bf16(const float* e, const float* w, const int32_t* ids, int rows, int k, int width,
@@ -218,21 +220,35 @@ private:
     struct PeerEp {
         int dev = -1;
         bool active = false;
+        bool p2p = false;
+        bool use_mmq = false;
+        int mmq_max_m = 0;                          // max owned experts in any layer (<= NE)
+        std::vector<int> mmq_m;                     // [NL] owned expert count per layer
+        std::unique_ptr<prefill::mmq::Context> mmq_ctx;
         cudaStream_t st = nullptr;
         cudaEvent_t ev_done = nullptr;
         std::vector<void*> bufs;
         ExpertBufs eb;
+        void* xq_src = nullptr;                     // [q8_bytes(ep_chunk_, LT)] token-major q8_1 on peer (MMQ)
         void* xq_lat = nullptr;
         int32_t* ids = nullptr;
         int32_t* ids_filt = nullptr;
         float* rw = nullptr;
         float* out = nullptr;
+        float* up_f32 = nullptr;                    // aliases `out` ([max(P*F, P*LT)])
+        int32_t* iota = nullptr;                    // [P] identity scatter indices 0..P-1 (MMQ)
+        int16_t* local_map = nullptr;               // [NL * NE] global e -> local 0..M-1 or -1 (MMQ)
         float* part = nullptr;                       // [ep_chunk_ * LT]
         float* part_main = nullptr;                  // [ep_chunk_ * LT] on main card
         const void** up_ptrs = nullptr;
         const void** dn_ptrs = nullptr;
         uint8_t* mask = nullptr;                     // [NL * NE] owner ids (0 = main/RAM, c+1 = peer c)
         std::vector<uint8_t> has_layer;              // [NL] 1 if this peer owns >= 1 expert in layer l
+        // Small pinned host staging when `!p2p` (zero host bounce when P2P is active).
+        void* h_q8 = nullptr;
+        int32_t* h_ids = nullptr;
+        float* h_rw = nullptr;
+        uint16_t* h_part = nullptr;
     };
     std::vector<PeerEp> ep_peers_;
     std::vector<void*> ep_main_bufs_;
@@ -240,6 +256,8 @@ private:
     int32_t* ep_ids_main_ = nullptr;                 // [ep_chunk_ * k] on main card
     float* ep_part_main_ = nullptr;                  // [rows_ * LT] on main card
     void* ep_tmp_lat_ = nullptr;                     // [act_bytes(ep_chunk_, LT)] on main card
+    void* ep_q8_main_ = nullptr;                     // [q8_bytes(ep_chunk_, LT)] on main card when any MMQ peer active
+    bool ep_has_mmq_ = false;
     const float* ep_lat_src_ = nullptr;              // source FP32 latent rows passed to latent()
     cudaEvent_t ep_ev_ready_ = nullptr;              // recorded on caller stream before peer cards pull slice inputs
 

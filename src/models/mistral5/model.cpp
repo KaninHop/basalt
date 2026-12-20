@@ -25,6 +25,7 @@
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -1005,13 +1006,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
             const uint64_t local_ctx = (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_);
             const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult_) +
                                         (uint64_t) slots_ * (4ull << 20);
-            tp_peer_extra_mib = 35 * slots_ + (int) (peer_cells >> 20);
+            tp_peer_extra_mib = 40 * slots_ + 80 + (int) (peer_cells >> 20);
         }
         if (s.peer_reserves_mib.size() < req.gpus.cards.size() - 1)
             s.peer_reserves_mib.resize(req.gpus.cards.size() - 1, std::max(req.peer_reserve_mib, 0));
         for (int r = 1; r < tp_size_; ++r) {
             const size_t c = (size_t) (r - 1);
             s.peer_reserves_mib[c] += tp_peer_extra_mib;
+        }
+        for (size_t c = (size_t) (tp_size_ - 1); c < s.peer_reserves_mib.size(); ++c) {
+            s.peer_reserves_mib[c] += 512;
         }
         s.peer_prefill_reserve_bytes = 640ull << 20;
         basalt::log::info(s.area.c_str(),
@@ -1045,14 +1049,48 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
+    const bool mmq_ep_ready =
+#ifdef BASALT_PEER_AMPERE
+        prefill::mmq::built() && prefill::mmq::fits(39, g.n_ff_exp) && prefill::mmq::fits(39, g.n_latent) &&
+        prefill::mmq::read_past_bytes(39, g.n_latent) == 0 && prefill::mmq::read_past_bytes(39, g.n_ff_exp) == 0;
+#else
+        false;
+#endif
+    const auto peer_ep_capable = [&](const model::GpuCards::Card& card) {
+        if (card.info.cc_major >= 12) return true;
+        return mmq_ep_ready && card.info.cc_major == 8 && (card.info.cc_minor == 6 || card.info.cc_minor == 0);
+    };
     const bool keep_homes = tp_keep_homes();
     bool all_sm120_peers = req.gpus.cards.size() > 1;
+    bool any_sm120_peer = false;
     for (size_t c = 1; c < req.gpus.cards.size(); ++c) {
-        if (req.gpus.cards[c].info.cc_major < 12) all_sm120_peers = false;
+        if (peer_ep_capable(req.gpus.cards[c])) any_sm120_peer = true;
+        else all_sm120_peers = false;
     }
     const char* ep_env = std::getenv("MISTRAL5_PEER_PREFILL");
     const bool peer_ep_enabled = !(ep_env && std::strcmp(ep_env, "0") == 0);
-    tp_peer_ep_no_stage_ = keep_homes && all_sm120_peers && peer_ep_enabled;
+    tp_peer_ep_no_stage_ = keep_homes && any_sm120_peer && peer_ep_enabled;
+    int non_sm120_experts = 0;
+    if (tp_peer_ep_no_stage_ && !all_sm120_peers) {
+        const uint64_t layer_slot = (uint64_t) layers * slot;
+        for (size_t c = 1; c < req.gpus.cards.size(); ++c) {
+            if (peer_ep_capable(req.gpus.cards[c])) continue;
+            cudaSetDevice(req.gpus.cards[c].device);
+            size_t pfree = 0, ptotal = 0;
+            if (core::gpu_mem_info(&pfree, &ptotal) == cudaSuccess) {
+                const uint64_t pres = (uint64_t) std::max(s.peer_reserve_for(c - 1), 0) * kMiB + s.peer_prefill_reserve_bytes;
+                if (pfree > pres && layer_slot > 0)
+                    non_sm120_experts += (int) std::min<uint64_t>((uint64_t) g.n_expert, (pfree - pres) / layer_slot);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        cudaSetDevice(device_);
+        non_sm120_experts = std::clamp(non_sm120_experts, 0, g.n_expert);
+        basalt::log::info(s.area.c_str(),
+                          "hybrid peers: reserving Rank 0 staging for up to %d non-SM120 peer experts/layer (%.0f MiB)",
+                          non_sm120_experts, (double) (2ull * (uint64_t) non_sm120_experts * slot) / kMiB);
+    }
     if (keep_homes) {
         s.keep_homes = true;
         s.peer_no_stage = tp_peer_ep_no_stage_;
@@ -1071,7 +1109,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     res.copies = need;
     if (keep_homes) {
         const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::tp_max_chunk()) +
-                                           (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull);
+                                           (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
+                                           2ull * (uint64_t) non_sm120_experts * slot;
         const uint64_t vision_room = vis_.staged() ? vis_.region_bytes() + (64ull << 20) : 0ull;
         const uint64_t transient_room = std::max(prompt_chunk_room, vision_room);
         const uint64_t base_r0_cells = tp_sdsa_sharded_
@@ -1118,8 +1157,29 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             int off = 0;
             for (int e = 0; e < pack_.geo.n_expert; ++e) {
                 const core::ExpertTier::Source src = tier_->locate(l, e);
-                if (tp_peer_ep_no_stage_) off += (src.dev == nullptr && src.peer == nullptr);
-                else off += (src.dev == nullptr);
+                if (tp_peer_ep_no_stage_) {
+                    if (src.dev == nullptr) {
+                        const int hc = src.peer ? tier_->home_card(l, e) : -1;
+                        const bool on_ep_peer = hc >= 0 && (size_t) (hc + 1) < req.gpus.cards.size() &&
+                                                (req.gpus.cards[(size_t) (hc + 1)].info.cc_major >= 12 ||
+#ifdef BASALT_PEER_AMPERE
+                                                 (req.gpus.cards[(size_t) (hc + 1)].info.cc_major == 8 &&
+                                                  (req.gpus.cards[(size_t) (hc + 1)].info.cc_minor == 6 ||
+                                                   req.gpus.cards[(size_t) (hc + 1)].info.cc_minor == 0) &&
+                                                  prefill::mmq::built() &&
+                                                  prefill::mmq::fits(39, pack_.geo.n_ff_exp) &&
+                                                  prefill::mmq::fits(39, pack_.geo.n_latent) &&
+                                                  prefill::mmq::read_past_bytes(39, pack_.geo.n_latent) == 0 &&
+                                                  prefill::mmq::read_past_bytes(39, pack_.geo.n_ff_exp) == 0)
+#else
+                                                 false
+#endif
+                                                );
+                        if (!on_ep_peer) ++off;
+                    }
+                } else {
+                    off += (src.dev == nullptr);
+                }
             }
             max_off = std::max(max_off, off);
         }

@@ -16,6 +16,15 @@ __global__ void filter_owner_ids_kernel(const int32_t* __restrict__ ids, const u
     out[i] = (e >= 0 && owner[e] == owner_id) ? e : -1;
 }
 
+// Maps global expert ids to compact local peer indices (0..M-1) or -1 if not owned by this peer.
+__global__ void map_local_ids_kernel(const int32_t* __restrict__ ids, const int16_t* __restrict__ local_map,
+                                     int32_t* __restrict__ out, int pairs) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int32_t e = ids[i];
+    out[i] = (e >= 0) ? (int32_t) local_map[e] : -1;
+}
+
 // Weighted latent sum over the slots owned by this device (ids[r*k + j] >= 0), preserving slot order.
 // Output is [rows][width] FP32 (10x smaller than [rows][k][width]).
 __global__ void weighted_sum_masked_kernel(const float* __restrict__ e, const float* __restrict__ w,
@@ -121,6 +130,12 @@ void filter_owner_ids(const int32_t* ids, const uint8_t* owner, uint8_t owner_id
     filter_owner_ids_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(ids, owner, owner_id, out, pairs);
 }
 
+void map_local_ids(const int32_t* ids, const int16_t* local_map, int32_t* out, int pairs, void* stream) {
+    if (pairs <= 0) return;
+    const unsigned blocks = (unsigned) ((pairs + 255) / 256);
+    map_local_ids_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(ids, local_map, out, pairs);
+}
+
 void weighted_sum_masked(const float* e, const float* w, const int32_t* ids, int rows, int k, int width, float* part,
                          void* stream) {
     if (rows <= 0 || width <= 0) return;
@@ -158,6 +173,7 @@ void rms_norm_rows(const float* x, int rows, int width, const float* norm, float
 void warm_peer_prefill_kernels() {
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, filter_owner_ids_kernel);
+    (void) cudaFuncGetAttributes(&fa, map_local_ids_kernel);
     (void) cudaFuncGetAttributes(&fa, weighted_sum_masked_kernel);
     (void) cudaFuncGetAttributes(&fa, add_f32_inplace_kernel);
     (void) cudaFuncGetAttributes(&fa, weighted_sum_masked_bf16_kernel);

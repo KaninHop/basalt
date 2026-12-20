@@ -123,6 +123,7 @@ struct TierExperts::Impl {
         bool peer_on = false;
         std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
         for (size_t c = 0; c < ps.size(); ++c) {
+            if (!peer_only && pd && rows <= pd->rows() && layer < pd->layers() && pd->owns_card((int) c)) continue;
             bool any = false;
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];

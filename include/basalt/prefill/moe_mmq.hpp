@@ -44,6 +44,10 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 /// bytes `quantize` writes when given those ids.
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
 
+/// Bounded gather_q8: skips rows r >= *n_rows_dev (when n_rows_dev != nullptr) with zero host sync.
+void gather_q8_bounded(const void* xq, int64_t src_rows, const int32_t* ids, const int32_t* n_rows_dev,
+                       void* dst, int64_t rows, int64_t cols, void* stream);
+
 /// One launch over n experts whose weights lie `expert_bytes` apart from `w`: for expert e, the activation rows
 /// [bounds[e], bounds[e+1]) of `xq` (bounds on the device, n+1 entries) times its [w_rows, w_cols] matrix into
 /// dst rows of the same indices (`ld_dst` floats apart, via `ids`: dst row = ids[row], an identity table works).
@@ -80,6 +84,11 @@ struct ClampedTails {
 /// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
+
+/// Fused Mistral-5 soft-clamped squared ReLU (`fmaxf(cap * tanhf(x / cap), 0)^2`) + q8_1 MMQ quantization.
+/// Skips rows r >= *n_rows_dev when n_rows_dev != nullptr (no host sync).
+void relu2_clamped_quantize(const float* x, void* xq, int d_type, int64_t rows, const int32_t* n_rows_dev,
+                            int64_t n_ff, float cap, void* stream);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
