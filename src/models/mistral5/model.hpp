@@ -87,6 +87,7 @@ struct MtpWeights {
 class TierExperts;
 class PromptPath;
 struct BatchScratch;
+struct PrefillLane;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -176,6 +177,11 @@ public:
     const float* tp_output_norm(int r) const { return r == 0 ? output_norm_ : tp_output_norm_[r]; }
     cudaStream_t tp_stream(int r) const { return r == 0 ? stream_ : tp_streams_[r]; }
     TpAllReduce* tp_ar() const { return tp_ar_.get(); }
+    // Configurable N-stream parallel prefill (MISTRAL5_PREFILL_STREAMS=1..4, default 2).
+    static int prefill_streams_config();
+    static int prefill_stream_chunk_config(int streams);
+    PrefillLane* ensure_prefill_lane(int lane_idx, int max_chunk, std::string& err);
+    void end_extra_prefill_lanes(bool release_all = false);
     GdpShape tp_gdp_shape() const {
         GdpShape s = pack_.geo.gdp;
         s.heads /= tp_size_;
@@ -266,6 +272,7 @@ private:
     float* tp_output_norm_[TpAllReduce::kMaxRanks] = {};
     cudaStream_t tp_streams_[TpAllReduce::kMaxRanks] = {};
     std::unique_ptr<TpAllReduce> tp_ar_;
+    std::vector<std::unique_ptr<PrefillLane>> prefill_lanes_;
     std::vector<DwmBlock> dwm_blocks_;
     float* dwm_vecs_[TpAllReduce::kMaxRanks] = {};
     int dwm_n_vecs_ = 0;

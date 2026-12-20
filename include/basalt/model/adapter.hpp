@@ -220,6 +220,8 @@ public:
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// Maximum total tokens across multiple sessions in a single ragged prefill_batch() call (0: unsupported).
     virtual int prefill_batch_rows() const { return 0; }
+    /// Number of concurrent disjoint prefill lanes supported by prefill_batch() (default 1).
+    virtual int prefill_batch_lanes() const { return 1; }
     /// Ragged concurrent prefill across `n` sessions in one batched forward pass (no head logits).
     /// Each `reqs[i]` carries `tokens`, `n_tokens`, `pos` for `sessions[i]`.
     /// Default falls back to serial prefill_chunk().

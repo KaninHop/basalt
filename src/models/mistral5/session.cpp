@@ -525,6 +525,183 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     return true;
 }
 
+PrefillLane::~PrefillLane() { destroy(); }
+
+void PrefillLane::destroy() {
+    if (tp_size > 0) {
+        if (st[0]) cudaStreamSynchronize(st[0]);
+        for (int r = 1; r < tp_size; ++r) {
+            if (st[r]) {
+                cudaSetDevice(tp_dev[r]);
+                cudaStreamSynchronize(st[r]);
+            }
+        }
+        cudaSetDevice(tp_dev[0]);
+    }
+    prompt.reset();
+    tp_ar.reset();
+    for (int r = 1; r < tp_size; ++r) {
+        cudaSetDevice(tp_dev[r]);
+        if (st[r]) {
+            cudaStreamDestroy(st[r]);
+            st[r] = nullptr;
+        }
+        if (row_dwm[r]) {
+            cudaFree(row_dwm[r]);
+            row_dwm[r] = nullptr;
+        }
+        if (tp_row_kv_h[r]) {
+            cudaFreeHost(tp_row_kv_h[r]);
+            tp_row_kv_h[r] = nullptr;
+        }
+        for (void* p : tp_sdsa[r].bufs) cudaFree(p);
+        tp_sdsa[r].bufs.clear();
+        tp_sdsa[r] = TpSdsaWork{};
+    }
+    if (tp_size > 0) cudaSetDevice(tp_dev[0]);
+    if (tp_row_kv_h[0]) {
+        cudaFreeHost(tp_row_kv_h[0]);
+        tp_row_kv_h[0] = nullptr;
+    }
+    for (void* p : tp_sdsa[0].bufs) cudaFree(p);
+    tp_sdsa[0].bufs.clear();
+    tp_sdsa[0] = TpSdsaWork{};
+    if (tp_merged_cand) {
+        cudaFree(tp_merged_cand);
+        tp_merged_cand = nullptr;
+    }
+    for (int r = 1; r < tp_size; ++r) {
+        if (tp_cand_stage0[r]) {
+            cudaFree(tp_cand_stage0[r]);
+            tp_cand_stage0[r] = nullptr;
+        }
+        if (tp_cand_cnt_stage0[r]) {
+            cudaFree(tp_cand_cnt_stage0[r]);
+            tp_cand_cnt_stage0[r] = nullptr;
+        }
+    }
+    if (row_dwm[0]) {
+        cudaFree(row_dwm[0]);
+        row_dwm[0] = nullptr;
+    }
+    if (row_dwm_h) {
+        cudaFreeHost(row_dwm_h);
+        row_dwm_h = nullptr;
+    }
+    if (fork_ev) {
+        cudaEventDestroy(fork_ev);
+        fork_ev = nullptr;
+    }
+    if (join_ev) {
+        cudaEventDestroy(join_ev);
+        join_ev = nullptr;
+    }
+    if (side) {
+        cudaStreamDestroy(side);
+        side = nullptr;
+    }
+    if (st[0]) {
+        cudaStreamDestroy(st[0]);
+        st[0] = nullptr;
+    }
+    ready = false;
+    tp_size = 0;
+}
+
+bool PrefillLane::init(Mistral5Model& m, int idx, int max_chunk, std::string& err) {
+    destroy();
+    lane_idx = idx;
+    tp_size = m.tp_size();
+    for (int r = 0; r < tp_size; ++r) tp_dev[r] = m.tp_dev(r);
+    const Geometry& g = m.geo();
+    const int64_t context = m.context();
+    const int prev = tp_dev[0];
+    cudaSetDevice(prev);
+
+    int prio_least = 0, prio_greatest = 0;
+    cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
+    if (cudaStreamCreateWithFlags(&st[0], cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side, cudaStreamNonBlocking, prio_greatest) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create prefill lane streams/events on GPU " + std::to_string(prev);
+        destroy();
+        return false;
+    }
+    for (int r = 1; r < tp_size; ++r) {
+        cudaSetDevice(tp_dev[r]);
+        if (cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking) != cudaSuccess) {
+            cudaSetDevice(prev);
+            err = "cannot create prefill lane TP stream on GPU " + std::to_string(tp_dev[r]);
+            destroy();
+            return false;
+        }
+    }
+    cudaSetDevice(prev);
+
+    tp_ar = std::make_unique<TpAllReduce>();
+    if (!tp_ar->init(tp_dev, tp_size, err)) {
+        cudaSetDevice(prev);
+        destroy();
+        return false;
+    }
+
+    const int64_t local_ctx = (context + tp_size - 1) / tp_size;
+    const int64_t score_cap = std::max<int64_t>(8ll << 20, 32ll * local_ctx);
+    const size_t tile = (size_t) TpAllReduce::kLseTileRows;
+    const size_t tk = (size_t) g.top_k;
+    const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap * sizeof(void*);
+    for (int r = 0; r < tp_size; ++r) {
+        cudaSetDevice(tp_dev[r]);
+        TpSdsaWork& sw = tp_sdsa[r];
+        sw.score_cap = score_cap;
+        bool rok = true;
+        auto a = [&](size_t bytes) { return core::device_take(sw.bufs, std::max<size_t>(bytes, 16), rok); };
+        sw.scores = (float*) a((size_t) score_cap * sizeof(float));
+        sw.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes((int) tile, g.top_k, local_ctx), 256));
+        sw.cand = (uint64_t*) a(tile * tk * sizeof(uint64_t));
+        sw.cand_cnt = (int32_t*) a(tile * sizeof(int32_t));
+        sw.dist_hist = (uint16_t*) a(tile * 256 * sizeof(uint16_t));
+        sw.dist_state = (DistTopkState*) a(tile * sizeof(DistTopkState));
+        sw.sel = (int32_t*) a(tile * tk * sizeof(int32_t));
+        sw.sel_cnt = (int32_t*) a(tile * sizeof(int32_t));
+        sw.attn_scr = a(split_attn_scratch_bytes((int) tile, g.n_head, g.top_k, local_ctx));
+        sw.part_o = (float*) a(tile * (size_t) g.n_head * (size_t) g.head_dim * sizeof(float));
+        sw.part_ml = (SdsaPart*) a(tile * (size_t) g.n_head * sizeof(SdsaPart));
+        sw.row_kv = (const uint8_t**) a(2 * rk_bytes);
+        sw.row_ik = sw.row_kv + (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap;
+        rok = rok && cudaHostAlloc((void**) &tp_row_kv_h[r], 2 * rk_bytes, cudaHostAllocPortable) == cudaSuccess;
+        if (r == 0 && rok) {
+            rok = cudaMalloc(&tp_merged_cand, tile * (size_t) tp_size * tk * sizeof(uint64_t)) == cudaSuccess;
+            for (int p = 1; p < tp_size && rok; ++p) {
+                rok = cudaMalloc(&tp_cand_stage0[p], tile * tk * sizeof(uint64_t)) == cudaSuccess &&
+                      cudaMalloc(&tp_cand_cnt_stage0[p], tile * sizeof(int32_t)) == cudaSuccess;
+            }
+        }
+        if (rok) rok = cudaMalloc(&row_dwm[r], (size_t) kTpRowTableCap) == cudaSuccess;
+        if (r == 0 && rok) rok = cudaHostAlloc((void**) &row_dwm_h, (size_t) kTpRowTableCap, cudaHostAllocPortable) == cudaSuccess;
+        if (!rok) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            err = "out of device memory for prefill lane " + std::to_string(idx) + " Split-KV scratch on GPU " +
+                  std::to_string(tp_dev[r]);
+            destroy();
+            return false;
+        }
+    }
+    cudaSetDevice(prev);
+
+    prompt = std::make_unique<PromptPath>(m, max_chunk, /*extra_lane=*/true, st);
+    if (!prompt->init(err)) {
+        cudaSetDevice(prev);
+        destroy();
+        return false;
+    }
+    ready = true;
+    basalt::log::info("basalt mistral5", "parallel prefill lane %d ready (max_chunk=%d)", idx, max_chunk);
+    return true;
+}
+
 // The sessions' one stream, the prompt path and the batch window's scratch.
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;

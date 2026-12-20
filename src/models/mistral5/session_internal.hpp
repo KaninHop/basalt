@@ -98,6 +98,7 @@ struct Drafts {
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 class Session;
+struct TpRunCtx;
 
 /// Lightweight per-rank dense + Split-KV SDSA scratch for TP=2/4 peers (ranks 1..N-1 hold NO MoE, NO router scratch).
 struct TpWork {
@@ -199,6 +200,37 @@ struct BatchScratch {
     model::BatchShared shared;
     ~BatchScratch();
 };
+
+/// Independent execution lane for configurable N-stream parallel prefill (MISTRAL5_PREFILL_STREAMS=1..4).
+/// Extra lanes (lane_idx >= 1) own dedicated CUDA streams, TpAllReduce P2P buffers/events, PromptPath,
+/// and Split-KV SDSA/DWM scratch so multiple disjoint prompt batches execute concurrently with zero contention.
+struct PrefillLane {
+    static constexpr int kMaxLanes = 4;
+    int lane_idx = 0;
+    int tp_size = 0;
+    int tp_dev[TpAllReduce::kMaxRanks] = {-1, -1, -1, -1};
+    cudaStream_t st[TpAllReduce::kMaxRanks] = {};
+    cudaStream_t side = nullptr;
+    cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+    std::unique_ptr<TpAllReduce> tp_ar;
+    std::unique_ptr<PromptPath> prompt;
+    TpSdsaWork tp_sdsa[TpAllReduce::kMaxRanks];
+    const uint8_t** tp_row_kv_h[TpAllReduce::kMaxRanks] = {};
+    uint64_t* tp_merged_cand = nullptr;
+    uint64_t* tp_cand_stage0[TpAllReduce::kMaxRanks] = {};
+    int32_t* tp_cand_cnt_stage0[TpAllReduce::kMaxRanks] = {};
+    uint8_t* row_dwm[TpAllReduce::kMaxRanks] = {};
+    uint8_t* row_dwm_h = nullptr;
+    bool ready = false;
+
+    PrefillLane() = default;
+    ~PrefillLane();
+    PrefillLane(const PrefillLane&) = delete;
+    PrefillLane& operator=(const PrefillLane&) = delete;
+    bool init(Mistral5Model& m, int idx, int max_chunk, std::string& err);
+    void destroy();
+};
+
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
                 int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false, bool tp_sdsa_sharded = false);
@@ -265,6 +297,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
     int prefill_batch_rows() const override;
+    int prefill_batch_lanes() const override;
     int prompt_fold_window() const override { return max_window(); }
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
@@ -294,6 +327,7 @@ protected:
 
 private:
     friend class PromptPath;
+    friend struct TpRunCtx;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
     /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
     static constexpr int kMtpState = -2;
@@ -304,6 +338,8 @@ private:
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
+    void body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, or a ragged concurrent prefill batch's.
     bool prompt_rows(int rows) const { return ragged_prompt_ || (rows > kRows && segs_.empty()); }
     static model::Result stale() {
@@ -430,6 +466,27 @@ private:
     bool batch_dwm_all_ = false;
     bool ragged_prompt_ = false;
     int row_kv_stride_ = kBatchCap;
+};
+
+/// Stack-local execution context for body_tp_ctx / sdsa_tp_ctx (zero shared mutable state across prefill lanes).
+struct TpRunCtx {
+    int lane = 0;
+    PromptPath* prompt = nullptr;
+    TpAllReduce* tp_ar = nullptr;
+    cudaStream_t st[TpAllReduce::kMaxRanks] = {};
+    cudaStream_t side = nullptr;
+    cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+    TpSdsaWork* tp_sdsa = nullptr;
+    uint8_t* const* row_dwm = nullptr;
+    uint64_t* tp_merged_cand = nullptr;
+    uint64_t* const* tp_cand_stage0 = nullptr;
+    int32_t* const* tp_cand_cnt_stage0 = nullptr;
+    const std::vector<Session::Seg>* segs = nullptr;
+    int row_kv_stride = kBatchCap;
+    bool batch_dwm_any = false;
+    bool batch_dwm_all = false;
+    bool ragged_prompt = false;
+    int scan_fork = -1;
 };
 
 }  // namespace basalt::models::mistral5

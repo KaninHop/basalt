@@ -43,7 +43,14 @@ uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_em
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
 
-PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
+PromptPath::PromptPath(Mistral5Model& m, int max_chunk_override, bool extra_lane, const cudaStream_t* tp_streams)
+    : m_(m),
+      max_chunk_override_(max_chunk_override),
+      extra_lane_(extra_lane),
+      tp_streams_(tp_streams),
+      w_(std::make_unique<Work>()) {}
+
+cudaStream_t PromptPath::lane_tp_stream(int r) const { return tp_streams_ ? tp_streams_[r] : m_.tp_stream(r); }
 
 PromptPath::~PromptPath() {
     close_peer_ep();
@@ -301,8 +308,8 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
-    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk (kTpMaxChunk under TP=2/4)
-    const int cap_chunk = m_.tp_size() > 1 ? tp_max_chunk() : kMaxChunk;
+    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk (effective_tp_max_chunk() under TP=2/4)
+    const int cap_chunk = m_.tp_size() > 1 ? effective_tp_max_chunk() : kMaxChunk;
     if (!began_) fit_ = cap_chunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
@@ -312,16 +319,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     core::ExpertTier* tier = m_.tier();
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
-    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
-        if (err.empty()) err = "the session stream failed";
+    if (!extra_lane_) {
+        if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+            if (err.empty()) err = "the session stream failed";
+            return false;
+        }
+        tier->settle();
+    } else if (cudaStreamSynchronize(st) != cudaSuccess) {
+        err = "the prefill lane stream failed";
         return false;
     }
-    tier->settle();
     const auto fallback = [&] {
         close_peer_ep();
         free_all();
-        if (!restore_tier(st, err)) return false;
-        basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
+        if (!extra_lane_ && !restore_tier(st, err)) return false;
+        basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging%s, reading in decode windows",
+                          extra_lane_ ? " (extra lane)" : "");
         windows = true;
         return true;
     };
@@ -376,7 +389,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
+        const bool lent = !extra_lane_ && round < 8 && tier->partial_lend() && tier->lend(need);
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             extra = 0;
             round = -1;
@@ -412,7 +425,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
     }
-    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (!extra_lane_ && (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess)) return false;
     cudaError_t status = alloc_all();
     stage_n_ = most;
     if (status == cudaSuccess && most > 0) {
@@ -494,13 +507,13 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     cudaStreamSynchronize(st);
     for (int r = 1; r < m_.tp_size(); ++r) {
         cudaSetDevice(m_.tp_dev(r));
-        cudaStreamSynchronize(m_.tp_stream(r));
+        cudaStreamSynchronize(lane_tp_stream(r));
     }
     if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     cudaStreamSynchronize(copy_);
     close_peer_ep();
     free_all();
-    return restore_tier(st, err);
+    return extra_lane_ ? true : restore_tier(st, err);
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -918,8 +931,9 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
                                          ? (m_.tp_sdsa_sharded() ? (352ull << 20) : (288ull << 20))
                                          : 0;
         for (const int cand : {4096, 3072, 2048, 1024, 512}) {
-            if (m_.tp_size() > 1 && cand > tp_max_chunk()) continue;
-            if (cand == 3072 && (m_.tp_size() == 1 || tp_max_chunk() != 3072)) continue;
+            const int eff_max = effective_tp_max_chunk();
+            if (m_.tp_size() > 1 && cand > eff_max) continue;
+            if (cand == 3072 && (m_.tp_size() == 1 || eff_max != 3072)) continue;
             const uint64_t need_b = card_mmq ? peer_ep_card_bytes_mmq(g, cand) : peer_ep_card_bytes(g, cand);
             if (need_b + (128ull << 20) + tp_headroom <= free_b) {
                 fit = cand;

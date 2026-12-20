@@ -116,6 +116,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     core::ExpertTier* t = m_.tier();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    if (low) m_.end_extra_prefill_lanes(true);
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
     if (low) {

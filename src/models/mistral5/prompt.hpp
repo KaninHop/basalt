@@ -66,8 +66,10 @@ public:
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
-    explicit PromptPath(Mistral5Model& m);
+    explicit PromptPath(Mistral5Model& m, int max_chunk_override = 0, bool extra_lane = false,
+                        const cudaStream_t* tp_streams = nullptr);
     ~PromptPath();
+    int effective_tp_max_chunk() const { return max_chunk_override_ > 0 ? max_chunk_override_ : tp_max_chunk(); }
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
@@ -151,6 +153,10 @@ private:
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
+    int max_chunk_override_ = 0;
+    bool extra_lane_ = false;
+    const cudaStream_t* tp_streams_ = nullptr;
+    cudaStream_t lane_tp_stream(int r) const;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;

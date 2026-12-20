@@ -81,6 +81,8 @@ Mistral5Model::~Mistral5Model() {
         }
     }
     if (tp_size_ > 1) cudaSetDevice(device_);
+    for (auto& ln : prefill_lanes_) ln.reset();
+    prefill_lanes_.clear();
     batch_.reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_, join_ev_})
@@ -1375,6 +1377,57 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
 uint64_t Mistral5Model::prompt_room() const {
     const uint64_t held = prompt_->held_bytes();
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
+}
+
+int Mistral5Model::prefill_streams_config() {
+    static const int n = [] {
+        const char* rp = std::getenv("MISTRAL5_RAGGED_PREFILL");
+        if (rp && std::strcmp(rp, "0") == 0) return 1;
+        const char* e = std::getenv("MISTRAL5_PREFILL_STREAMS");
+        if (!e || !e[0]) return 2;
+        const int v = std::atoi(e);
+        return std::max(1, std::min(PrefillLane::kMaxLanes, v));
+    }();
+    return n;
+}
+
+int Mistral5Model::prefill_stream_chunk_config(int streams) {
+    (void) streams;
+    if (const char* e = std::getenv("MISTRAL5_PREFILL_STREAM_CHUNK"); e && e[0]) {
+        const int v = std::atoi(e);
+        if (v == 512 || v == 1024 || v == 2048) return v;
+    }
+    return PromptPath::tp_max_chunk();
+}
+
+PrefillLane* Mistral5Model::ensure_prefill_lane(int lane_idx, int max_chunk, std::string& err) {
+    if (lane_idx <= 0 || lane_idx >= PrefillLane::kMaxLanes || tp_size_ <= 1 || !tp_sdsa_sharded_) return nullptr;
+    const size_t idx = (size_t) (lane_idx - 1);
+    if (prefill_lanes_.size() <= idx) prefill_lanes_.resize(idx + 1);
+    if (!prefill_lanes_[idx]) prefill_lanes_[idx] = std::make_unique<PrefillLane>();
+    PrefillLane& pl = *prefill_lanes_[idx];
+    if (!pl.ready) {
+        if (!pl.init(*this, lane_idx, max_chunk, err)) {
+            basalt::log::warn("basalt mistral5", "parallel prefill lane %d unavailable (%s); falling back to fewer lanes",
+                              lane_idx, err.c_str());
+            err.clear();
+            pl.destroy();
+            return nullptr;
+        }
+        basalt::log::info("basalt mistral5", "parallel prefill lane %d ready (max_chunk=%d)", lane_idx, max_chunk);
+    }
+    return &pl;
+}
+
+void Mistral5Model::end_extra_prefill_lanes(bool release_all) {
+    for (auto& pl : prefill_lanes_) {
+        if (!pl) continue;
+        if (pl->prompt && pl->prompt->began()) {
+            std::string e;
+            (void) pl->prompt->end(pl->st[0], e);
+        }
+        if (release_all) pl.reset();
+    }
 }
 
 }  // namespace basalt::models::mistral5

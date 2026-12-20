@@ -518,21 +518,66 @@ bool Runtime::batch_round() {
                 return e && e[0] ? std::max(64, std::atoi(e)) : 512;
             }();
             if (total_avail > ragged_min_rows) {
-                const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, ragged_decode_budget);
+                const int pb_lanes = std::max(1, slot_session(act[0]).prefill_batch_lanes());
+                const int need_lanes = (int) ((total_avail + pb_cap - 1) / pb_cap);
+                const int active_lanes = (decoding_slots.empty() && total_avail > pb_cap)
+                                             ? std::min<int>({pb_lanes, (int) reading_slots.size(), need_lanes})
+                                             : 1;
                 const size_t nr = reading_slots.size();
                 std::vector<int> alloc(nr, 0);
-                int rem = budget;
-                while (rem > 0) {
-                    int active_r = 0;
-                    for (size_t i = 0; i < nr; ++i)
-                        if (alloc[i] < avail[i]) ++active_r;
-                    if (active_r == 0) break;
-                    const int share = std::max(1, rem / active_r);
-                    for (size_t i = 0; i < nr && rem > 0; ++i) {
-                        if (alloc[i] >= avail[i]) continue;
-                        const int add = std::min({share, avail[i] - alloc[i], rem});
-                        alloc[i] += add;
-                        rem -= add;
+                if (active_lanes == 1) {
+                    const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, ragged_decode_budget);
+                    int rem = budget;
+                    while (rem > 0) {
+                        int active_r = 0;
+                        for (size_t i = 0; i < nr; ++i)
+                            if (alloc[i] < std::min(avail[i], budget)) ++active_r;
+                        if (active_r == 0) break;
+                        const int share = std::max(1, rem / active_r);
+                        for (size_t i = 0; i < nr && rem > 0; ++i) {
+                            const int cap_i = std::min(avail[i], budget);
+                            if (alloc[i] >= cap_i) continue;
+                            const int add = std::min({share, cap_i - alloc[i], rem});
+                            alloc[i] += add;
+                            rem -= add;
+                        }
+                    }
+                } else {
+                    static uint64_t ragged_rot = 0;
+                    const size_t rot = (size_t) (ragged_rot++ % nr);
+                    std::vector<size_t> order(nr);
+                    for (size_t k = 0; k < nr; ++k) order[k] = (k + rot) % nr;
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b_idx) {
+                        return std::min(avail[a], pb_cap) > std::min(avail[b_idx], pb_cap);
+                    });
+                    std::vector<std::vector<size_t>> bins((size_t) active_lanes);
+                    std::vector<int64_t> bin_avail((size_t) active_lanes, 0);
+                    for (size_t idx : order) {
+                        const int cap_i = std::min(avail[idx], pb_cap);
+                        if (cap_i <= 0) continue;
+                        int best = 0;
+                        for (int p = 1; p < active_lanes; ++p)
+                            if (bin_avail[(size_t) p] < bin_avail[(size_t) best]) best = p;
+                        bins[(size_t) best].push_back(idx);
+                        bin_avail[(size_t) best] += cap_i;
+                    }
+                    for (int p = 0; p < active_lanes; ++p) {
+                        int rem = pb_cap;
+                        while (rem > 0) {
+                            int active_r = 0;
+                            for (size_t i : bins[(size_t) p])
+                                if (alloc[i] < std::min(avail[i], pb_cap)) ++active_r;
+                            if (active_r == 0) break;
+                            const int share = std::max(1, rem / active_r);
+                            for (size_t i : bins[(size_t) p]) {
+                                if (rem <= 0) break;
+                                const int cap_i = std::min(avail[i], pb_cap);
+                                if (alloc[i] >= cap_i) continue;
+                                const int add = std::min({share, cap_i - alloc[i], rem});
+                                alloc[i] += add;
+                                rem -= add;
+                            }
+                        }
                     }
                 }
                 std::vector<std::vector<int32_t>> tok_bufs;

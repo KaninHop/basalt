@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 
@@ -164,7 +165,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    m_.end_extra_prefill_lanes(false);
+    return prompt_->end(stream_, err);
+}
 
 int Session::prefill_window_rows() const {
     if (m_.slots() <= 1) return 0;
@@ -173,7 +177,11 @@ int Session::prefill_window_rows() const {
 
 int Session::prefill_batch_rows() const {
     if (m_.tp_size() <= 1 || !m_.tp_sdsa_sharded() || m_.slots() <= 1 || !ragged_prefill_enabled()) return 0;
-    return PromptPath::tp_max_chunk();
+    return m_.prefill_stream_chunk_config(m_.prefill_streams_config());
+}
+
+int Session::prefill_batch_lanes() const {
+    return prefill_batch_rows() > 0 ? m_.prefill_streams_config() : 1;
 }
 
 void Session::between_requests() {
@@ -187,21 +195,26 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
         return {};
     }
+    const int max_lanes = m_.prefill_streams_config();
+    const int lane_cap = m_.prefill_stream_chunk_config(max_lanes);
+    std::vector<int> active_idx;
+    active_idx.reserve((size_t) n);
     int total_rows = 0;
     for (int i = 0; i < n; ++i) {
         if (reqs[i].n_tokens < 0) return {model::Status::Error, "mistral5: negative prefill_batch token count"};
+        if (reqs[i].n_tokens == 0) continue;
+        active_idx.push_back(i);
         total_rows += reqs[i].n_tokens;
     }
-    if (total_rows <= 0) return {};
-    if (total_rows > PromptPath::tp_max_chunk() || total_rows > kTpRowTableCap) {
-        for (int i = 0; i < n; ++i)
+    if (active_idx.empty()) return {};
+    if (max_lanes == 1 && (total_rows > lane_cap || total_rows > kTpRowTableCap)) {
+        for (int i : active_idx)
             if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
         return {};
     }
 
     // Validate all segments up front before mutating session state.
-    for (int i = 0; i < n; ++i) {
-        if (reqs[i].n_tokens == 0) continue;
+    for (int i : active_idx) {
         Session* s = static_cast<Session*>(sessions[i]);
         if (s->stale_ && reqs[i].pos > 0) return stale();
         if (reqs[i].pos + reqs[i].n_tokens > m_.context())
@@ -209,17 +222,17 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         if (model::Result b = s->ensured(reqs[i].pos + reqs[i].n_tokens); !b.ok()) return b;
     }
 
-    std::string err;
-    bool windows = false;
-    if (!prompt_->begin(stream_, total_rows, windows, err)) return {model::Status::Error, "mistral5: " + err};
-    if (windows || total_rows > prompt_->chunk_rows()) {
-        for (int i = 0; i < n; ++i)
-            if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
-        return {};
+    // If any single item exceeds lane_cap, fall back cleanly to serial prefill_chunk.
+    for (int i : active_idx) {
+        if (reqs[i].n_tokens > lane_cap || reqs[i].n_tokens > kTpRowTableCap) {
+            for (int j : active_idx)
+                if (model::Result r = sessions[j]->prefill_chunk(reqs[j]); !r.ok()) return r;
+            return {};
+        }
     }
 
-    for (int i = 0; i < n; ++i) {
-        if (reqs[i].n_tokens == 0) continue;
+    std::string err;
+    for (int i : active_idx) {
         Session* s = static_cast<Session*>(sessions[i]);
         s->stale_ = true;
         if (!s->settle(reqs[i].pos, err)) return {model::Status::Error, "mistral5: " + err};
@@ -227,159 +240,317 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         m_.draft_ctx(reqs[i].tokens, reqs[i].n_tokens, -1, stream_);
     }
 
-    struct RaggedScope {
-        Session* self;
-        ~RaggedScope() {
-            self->ragged_prompt_ = false;
-            self->segs_.clear();
-            self->batch_dwm_any_ = false;
-            self->batch_dwm_all_ = false;
-            self->row_kv_stride_ = kBatchCap;
-        }
-    } scope{this};
-
-    segs_.clear();
-    batch_dwm_any_ = false;
-    batch_dwm_all_ = true;
-    std::vector<int32_t> tokens_flat((size_t) total_rows);
-    std::vector<int32_t> pos_flat((size_t) total_rows);
-    std::vector<const int32_t*> seg_toks;
-    seg_toks.reserve((size_t) n);
-    int cur_row = 0;
-    for (int i = 0; i < n; ++i) {
-        const int rn = reqs[i].n_tokens;
-        if (rn == 0) continue;
-        Session* s = static_cast<Session*>(sessions[i]);
-        const int64_t keys = s->keys_of(reqs[i].pos + rn - 1);
-        segs_.push_back({s, cur_row, rn, reqs[i].pos, keys});
-        seg_toks.push_back(reqs[i].tokens);
-        std::memcpy(tokens_flat.data() + cur_row, reqs[i].tokens, (size_t) rn * sizeof(int32_t));
-        for (int j = 0; j < rn; ++j) pos_flat[(size_t) (cur_row + j)] = (int32_t) (reqs[i].pos + j);
-        batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
-        batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
-        cur_row += rn;
-    }
-    if (segs_.empty()) return {};
-
-    BatchScratch& b = m_.batch();
-    const int slot = (int) (b.stage_n++ % kStage);
-    core::window_sync::host_sync(b.stage_ev[slot]);
     const int N = m_.tp_size();
     const int Ls = g_.sdsa_layers();
-    row_kv_stride_ = total_rows;
-    try {
-        for (int tr = 0; tr < N; ++tr) {
-            const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kTpRowTableCap;
-            const uint8_t** thi = th + (size_t) Ls * kTpRowTableCap;
-            for (const Seg& sg : segs_)
-                for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
-                    for (int l = 0; l < Ls; ++l) {
-                        th[(size_t) l * (size_t) total_rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].kv;
-                        thi[(size_t) l * (size_t) total_rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].idx;
+    const int E = g_.n_embd;
+    BatchScratch& b = m_.batch();
+
+    // LPT sort descending by length for balanced multi-lane bin packing.
+    std::sort(active_idx.begin(), active_idx.end(),
+              [&](int a, int b_idx) { return reqs[a].n_tokens > reqs[b_idx].n_tokens; });
+
+    const int need_lanes = (total_rows + lane_cap - 1) / lane_cap;
+    const int target_lanes =
+        (max_lanes >= 2 && active_idx.size() >= 2 && need_lanes >= 2)
+            ? std::min<int>({max_lanes, (int) active_idx.size(), need_lanes})
+            : 1;
+
+    std::vector<int> remaining = std::move(active_idx);
+    while (!remaining.empty()) {
+        // Pack one wave across up to target_lanes disjoint bins (each <= lane_cap rows).
+        std::vector<std::vector<int>> bins((size_t) target_lanes);
+        std::vector<int> bin_rows((size_t) target_lanes, 0);
+        std::vector<int> next_wave;
+        for (int idx : remaining) {
+            const int rn = reqs[idx].n_tokens;
+            int best = -1;
+            for (int p = 0; p < target_lanes; ++p) {
+                if (bin_rows[(size_t) p] + rn <= lane_cap && (best < 0 || bin_rows[(size_t) p] < bin_rows[(size_t) best]))
+                    best = p;
+            }
+            if (best >= 0) {
+                bins[(size_t) best].push_back(idx);
+                bin_rows[(size_t) best] += rn;
+            } else {
+                next_wave.push_back(idx);
+            }
+        }
+        // Drop empty bins.
+        std::vector<std::vector<int>> wave_bins;
+        std::vector<int> wave_rows;
+        for (size_t p = 0; p < bins.size(); ++p) {
+            if (!bins[p].empty()) {
+                wave_bins.push_back(std::move(bins[p]));
+                wave_rows.push_back(bin_rows[p]);
+            }
+        }
+
+        // Open lane PromptPaths on the main thread; fold any unavailable extra lane into next_wave.
+        struct LaneJob {
+            int lane_idx = 0;
+            TpRunCtx ctx;
+            std::vector<Seg> segs;
+            std::vector<const int32_t*> seg_toks;
+            std::vector<int32_t> tokens_flat;
+            std::vector<int32_t> pos_flat;
+            int total_rows = 0;
+            const uint8_t** kv_h[TpAllReduce::kMaxRanks] = {};
+            uint8_t* dwm_h = nullptr;
+            std::string err;
+        };
+        std::vector<LaneJob> jobs;
+        jobs.reserve(wave_bins.size());
+
+        const int slot0 = (int) (b.stage_n++ % kStage);
+        core::window_sync::host_sync(b.stage_ev[slot0]);
+
+        bool win0 = false;
+        if (!prompt_->begin(stream_, wave_rows[0], win0, err))
+            return {model::Status::Error, "mistral5: " + err};
+        if (win0 || wave_rows[0] > prompt_->chunk_rows()) {
+            for (const auto& wb : wave_bins)
+                for (int idx : wb) {
+                    static_cast<Session*>(sessions[idx])->stale_ = false;
+                    if (model::Result r = sessions[idx]->prefill_chunk(reqs[idx]); !r.ok()) return r;
+                }
+            for (int idx : next_wave) {
+                static_cast<Session*>(sessions[idx])->stale_ = false;
+                if (model::Result r = sessions[idx]->prefill_chunk(reqs[idx]); !r.ok()) return r;
+            }
+            return {};
+        }
+
+        auto fill_job = [&](LaneJob& job, const std::vector<int>& idxs) {
+            job.total_rows = 0;
+            for (int idx : idxs) job.total_rows += reqs[idx].n_tokens;
+            job.tokens_flat.resize((size_t) job.total_rows);
+            job.pos_flat.resize((size_t) job.total_rows);
+            job.seg_toks.reserve(idxs.size());
+            job.ctx.batch_dwm_any = false;
+            job.ctx.batch_dwm_all = true;
+            job.ctx.ragged_prompt = true;
+            job.ctx.row_kv_stride = job.total_rows;
+            int cur_row = 0;
+            for (int idx : idxs) {
+                const int rn = reqs[idx].n_tokens;
+                Session* s = static_cast<Session*>(sessions[idx]);
+                const int64_t keys = s->keys_of(reqs[idx].pos + rn - 1);
+                job.segs.push_back({s, cur_row, rn, reqs[idx].pos, keys});
+                job.seg_toks.push_back(reqs[idx].tokens);
+                std::memcpy(job.tokens_flat.data() + cur_row, reqs[idx].tokens, (size_t) rn * sizeof(int32_t));
+                for (int j = 0; j < rn; ++j) job.pos_flat[(size_t) (cur_row + j)] = (int32_t) (reqs[idx].pos + j);
+                job.ctx.batch_dwm_any = job.ctx.batch_dwm_any || s->dwm_on_;
+                job.ctx.batch_dwm_all = job.ctx.batch_dwm_all && s->dwm_on_;
+                cur_row += rn;
+            }
+            job.ctx.segs = &job.segs;
+        };
+
+        {
+            LaneJob j0;
+            j0.lane_idx = 0;
+            j0.ctx.lane = 0;
+            j0.ctx.prompt = prompt_;
+            j0.ctx.tp_ar = m_.tp_ar();
+            j0.ctx.st[0] = stream_;
+            for (int r = 1; r < N; ++r) j0.ctx.st[r] = m_.tp_stream(r);
+            j0.ctx.side = side_;
+            j0.ctx.fork_ev = fork_ev_;
+            j0.ctx.join_ev = join_ev_;
+            j0.ctx.tp_sdsa = b.tp_sdsa;
+            j0.ctx.row_dwm = b.row_dwm;
+            j0.ctx.tp_merged_cand = b.tp_merged_cand;
+            j0.ctx.tp_cand_stage0 = b.tp_cand_stage0;
+            j0.ctx.tp_cand_cnt_stage0 = b.tp_cand_cnt_stage0;
+            for (int r = 0; r < N; ++r)
+                j0.kv_h[r] = b.tp_row_kv_h[r] + (size_t) slot0 * 2 * (size_t) Ls * kTpRowTableCap;
+            j0.dwm_h = b.row_dwm_h + (size_t) slot0 * kTpRowTableCap;
+            fill_job(j0, wave_bins[0]);
+            jobs.push_back(std::move(j0));
+        }
+
+        for (size_t p = 1; p < wave_bins.size(); ++p) {
+            std::string lerr;
+            PrefillLane* pl = m_.ensure_prefill_lane((int) p, lane_cap, lerr);
+            bool win_p = false;
+            if (!pl || !pl->prompt->begin(pl->st[0], wave_rows[p], win_p, lerr) || win_p ||
+                wave_rows[p] > pl->prompt->chunk_rows()) {
+                if (pl && pl->prompt && pl->prompt->began()) {
+                    std::string ee;
+                    (void) pl->prompt->end(pl->st[0], ee);
+                }
+                for (int idx : wave_bins[p]) next_wave.push_back(idx);
+                continue;
+            }
+            LaneJob jp;
+            jp.lane_idx = (int) p;
+            jp.ctx.lane = (int) p;
+            jp.ctx.prompt = pl->prompt.get();
+            jp.ctx.tp_ar = pl->tp_ar.get();
+            for (int r = 0; r < N; ++r) jp.ctx.st[r] = pl->st[r];
+            jp.ctx.side = pl->side;
+            jp.ctx.fork_ev = pl->fork_ev;
+            jp.ctx.join_ev = pl->join_ev;
+            jp.ctx.tp_sdsa = pl->tp_sdsa;
+            jp.ctx.row_dwm = pl->row_dwm;
+            jp.ctx.tp_merged_cand = pl->tp_merged_cand;
+            jp.ctx.tp_cand_stage0 = pl->tp_cand_stage0;
+            jp.ctx.tp_cand_cnt_stage0 = pl->tp_cand_cnt_stage0;
+            for (int r = 0; r < N; ++r) jp.kv_h[r] = pl->tp_row_kv_h[r];
+            jp.dwm_h = pl->row_dwm_h;
+            fill_job(jp, wave_bins[p]);
+            jobs.push_back(std::move(jp));
+        }
+
+        // Re-bind ctx.segs pointers after vector growth.
+        for (LaneJob& job : jobs) job.ctx.segs = &job.segs;
+
+        auto exec_job = [&](LaneJob& job) {
+            try {
+                cudaSetDevice(m_.tp_dev(0));
+                TpRunCtx& ctx = job.ctx;
+                const int rows = job.total_rows;
+                for (int tr = 0; tr < N; ++tr) {
+                    const uint8_t** th = job.kv_h[tr];
+                    const uint8_t** thi = th + (size_t) Ls * kTpRowTableCap;
+                    for (const Seg& sg : job.segs)
+                        for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
+                            for (int l = 0; l < Ls; ++l) {
+                                th[(size_t) l * (size_t) rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].kv;
+                                thi[(size_t) l * (size_t) rows + (size_t) row] = sg.s->tp_caches_[tr][(size_t) l].idx;
+                            }
+                    cudaSetDevice(m_.tp_dev(tr));
+                    const cudaStream_t st = ctx.st[tr];
+                    const size_t bytes = (size_t) Ls * (size_t) rows * sizeof(void*);
+                    cudaMemcpyAsync(ctx.tp_sdsa[tr].row_kv, th, bytes, cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(ctx.tp_sdsa[tr].row_ik, thi, bytes, cudaMemcpyHostToDevice, st);
+                }
+                if (m_.dwm_loaded() && ctx.batch_dwm_any && !ctx.batch_dwm_all) {
+                    uint8_t* dh = job.dwm_h;
+                    for (const Seg& sg : job.segs) {
+                        const uint8_t on = sg.s->dwm_on_ ? 1u : 0u;
+                        std::fill(dh + sg.row0, dh + sg.row0 + sg.rows, on);
                     }
-            cudaSetDevice(m_.tp_dev(tr));
-            const cudaStream_t st = m_.tp_stream(tr);
-            const size_t bytes = (size_t) Ls * (size_t) total_rows * sizeof(void*);
-            cudaMemcpyAsync(b.tp_sdsa[tr].row_kv, th, bytes, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(b.tp_sdsa[tr].row_ik, thi, bytes, cudaMemcpyHostToDevice, st);
-        }
-        if (m_.dwm_loaded() && batch_dwm_any_ && !batch_dwm_all_) {
-            uint8_t* dh = b.row_dwm_h + (size_t) slot * kTpRowTableCap;
-            for (const Seg& sg : segs_) {
-                const uint8_t on = sg.s->dwm_on_ ? 1u : 0u;
-                std::fill(dh + sg.row0, dh + sg.row0 + sg.rows, on);
-            }
-            for (int tr = 0; tr < N; ++tr) {
-                cudaSetDevice(m_.tp_dev(tr));
-                cudaMemcpyAsync(b.row_dwm[tr], dh, (size_t) total_rows, cudaMemcpyHostToDevice, m_.tp_stream(tr));
-            }
-        }
-        cudaSetDevice(m_.device());
-        cudaEventRecord(b.stage_ev[slot], stream_);
+                    for (int tr = 0; tr < N; ++tr) {
+                        cudaSetDevice(m_.tp_dev(tr));
+                        cudaMemcpyAsync(ctx.row_dwm[tr], dh, (size_t) rows, cudaMemcpyHostToDevice, ctx.st[tr]);
+                    }
+                }
+                cudaSetDevice(m_.tp_dev(0));
+                if (job.lane_idx == 0) cudaEventRecord(b.stage_ev[slot0], ctx.st[0]);
 
-        prompt_->use(0);
-        prompt_->stage_ragged(tokens_flat.data(), pos_flat.data(), total_rows, stream_);
-        Work& w = prompt_->work();
-        const int E = g_.n_embd;
-        embed_streams(m_.embedding(), w.io, total_rows, E, w.streams, stream_);
-        if (m_.embedding_host()) {
-            for (int r = 1; r < N; ++r) {
+                ctx.prompt->use(0);
+                ctx.prompt->stage_ragged(job.tokens_flat.data(), job.pos_flat.data(), rows, ctx.st[0]);
+                Work& w = ctx.prompt->work();
+                embed_streams(m_.embedding(), w.io, rows, E, w.streams, ctx.st[0]);
+                if (m_.embedding_host()) {
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        const cudaStream_t st = ctx.st[r];
+                        ctx.prompt->tp_stage_tokens(r, rows, st);
+                        embed_streams(m_.embedding(), ctx.prompt->tp_work(r).io, rows, E, ctx.prompt->tp_work(r).streams, st);
+                    }
+                    cudaSetDevice(m_.tp_dev(0));
+                } else {
+                    float* dsts[TpAllReduce::kMaxRanks] = {};
+                    void* vst[TpAllReduce::kMaxRanks] = {ctx.st[0]};
+                    for (int r = 1; r < N; ++r) {
+                        dsts[r] = ctx.prompt->tp_work(r).streams;
+                        vst[r] = ctx.st[r];
+                    }
+                    ctx.tp_ar->broadcast(w.streams, dsts, vst, (int64_t) rows * kStreams * E);
+                    for (int r = 1; r < N; ++r) {
+                        cudaSetDevice(m_.tp_dev(r));
+                        ctx.prompt->tp_stage_tokens(r, rows, ctx.st[r]);
+                    }
+                    cudaSetDevice(m_.tp_dev(0));
+                }
+
+                ctx.prompt->start(ctx.st[0]);
+                body_tp_ctx(ctx, w, rows, 0, 0, /*window=*/false);
+                ctx.prompt->use(0);
+
+                for (int r = 1; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    if (cudaStreamSynchronize(ctx.st[r]) != cudaSuccess) {
+                        cudaSetDevice(m_.tp_dev(0));
+                        job.err = "ragged prefill failed on TP rank " + std::to_string(r) + " (lane " +
+                                  std::to_string(job.lane_idx) + ")";
+                        return;
+                    }
+                }
+                cudaSetDevice(m_.tp_dev(0));
+                if (cudaStreamSynchronize(ctx.st[0]) != cudaSuccess) {
+                    job.err = "ragged prefill failed (lane " + std::to_string(job.lane_idx) + ")";
+                    return;
+                }
+                if (!check(job.err)) return;
+            } catch (const std::exception& e) {
+                cudaSetDevice(m_.tp_dev(0));
+                job.err = e.what();
+            }
+        };
+
+        // Ensure settle() / prompt_->begin() work enqueued on Lane 0 streams is visible to extra lanes.
+        if (jobs.size() > 1) {
+            for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
-                const cudaStream_t st = m_.tp_stream(r);
-                prompt_->tp_stage_tokens(r, total_rows, st);
-                embed_streams(m_.embedding(), prompt_->tp_work(r).io, total_rows, E, prompt_->tp_work(r).streams, st);
+                cudaStreamSynchronize(m_.tp_stream(r));
             }
-            cudaSetDevice(m_.device());
-        } else {
-            float* dsts[TpAllReduce::kMaxRanks] = {};
-            void* vst[TpAllReduce::kMaxRanks] = {stream_};
-            for (int r = 1; r < N; ++r) {
-                dsts[r] = prompt_->tp_work(r).streams;
-                vst[r] = m_.tp_stream(r);
-            }
-            m_.tp_ar()->broadcast(w.streams, dsts, vst, (int64_t) total_rows * kStreams * E);
-            for (int r = 1; r < N; ++r) {
-                cudaSetDevice(m_.tp_dev(r));
-                prompt_->tp_stage_tokens(r, total_rows, m_.tp_stream(r));
-            }
-            cudaSetDevice(m_.device());
+            cudaSetDevice(m_.tp_dev(0));
         }
 
-        prompt_->start(stream_);
-        ragged_prompt_ = true;
-        body_tp(w, total_rows, 0, 0, /*window=*/false);
-        ragged_prompt_ = false;
+        // Run lanes concurrently: lanes 1..K-1 on worker threads, lane 0 on main thread.
+        std::vector<std::thread> workers;
+        workers.reserve(jobs.size() > 1 ? jobs.size() - 1 : 0);
+        for (size_t p = 1; p < jobs.size(); ++p)
+            workers.emplace_back([&, p] { exec_job(jobs[p]); });
+        exec_job(jobs[0]);
+        for (std::thread& th : workers) th.join();
 
-        // Clear leader batch state before per-segment MTP history calls.
-        const std::vector<Seg> done_segs = std::move(segs_);
+        for (const LaneJob& job : jobs) {
+            if (!job.err.empty()) return {model::Status::Error, "mistral5: " + job.err};
+        }
+
+        // Sequential post-wave MTP history update & session state commit on main thread.
         segs_.clear();
+        ragged_prompt_ = false;
         row_kv_stride_ = kBatchCap;
         batch_dwm_any_ = false;
         batch_dwm_all_ = false;
-
-        if (m_.mtp()) {
-            for (size_t i = 0; i < done_segs.size(); ++i) {
-                const Seg& sg = done_segs[i];
-                const int32_t* tk = seg_toks[i];
-                if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
-                    cudaMemcpyAsync(sg.s->ds_.w.hn, sg.s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                    if (!sg.s->mtp_history(sg.s->w_, sg.pos - 1, 1, tk, sg.s->ds_.w.hn, err))
+        for (const LaneJob& job : jobs) {
+            Work& w = job.ctx.prompt->work();
+            if (m_.mtp()) {
+                for (size_t i = 0; i < job.segs.size(); ++i) {
+                    const Seg& sg = job.segs[i];
+                    const int32_t* tk = job.seg_toks[i];
+                    if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
+                        cudaMemcpyAsync(sg.s->ds_.w.hn, sg.s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                        if (!sg.s->mtp_history(sg.s->w_, sg.pos - 1, 1, tk, sg.s->ds_.w.hn, err))
+                            return {model::Status::Error, "mistral5: " + err};
+                    }
+                    if (sg.rows > 1 && !sg.s->mtp_history(w, sg.pos, sg.rows - 1, tk + 1, w.hn + (size_t) sg.row0 * E, err))
                         return {model::Status::Error, "mistral5: " + err};
+                    cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                                    cudaMemcpyDeviceToDevice, stream_);
+                    sg.s->mtp_next_ = sg.pos + sg.rows - 1;
                 }
-                if (sg.rows > 1 && !sg.s->mtp_history(w, sg.pos, sg.rows - 1, tk + 1, w.hn + (size_t) sg.row0 * E, err))
-                    return {model::Status::Error, "mistral5: " + err};
-                cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
-                                cudaMemcpyDeviceToDevice, stream_);
-                sg.s->mtp_next_ = sg.pos + sg.rows - 1;
             }
         }
-        prompt_->use(0);
-
-        for (int r = 1; r < N; ++r) {
-            cudaSetDevice(m_.tp_dev(r));
-            if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
-                cudaSetDevice(m_.device());
-                return {model::Status::Error, "mistral5: ragged prefill failed on TP rank " + std::to_string(r)};
-            }
-        }
-        cudaSetDevice(m_.device());
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: ragged prefill failed"};
-        if (!check(err)) return {model::Status::Error, "mistral5: " + err};
-
-        for (size_t i = 0; i < done_segs.size(); ++i) {
-            const Seg& sg = done_segs[i];
-            sg.s->hist_.insert(sg.s->hist_.end(), seg_toks[i], seg_toks[i] + sg.rows);
-            sg.s->win_pos_ = sg.pos + sg.rows;
-            sg.s->win_rows_ = 0;
-            sg.s->head_rows_ = 0;
-            sg.s->stale_ = false;
+            return {model::Status::Error, "mistral5: MTP history update failed after parallel prefill"};
+        for (const LaneJob& job : jobs) {
+            for (size_t i = 0; i < job.segs.size(); ++i) {
+                const Seg& sg = job.segs[i];
+                sg.s->hist_.insert(sg.s->hist_.end(), job.seg_toks[i], job.seg_toks[i] + sg.rows);
+                sg.s->win_pos_ = sg.pos + sg.rows;
+                sg.s->win_rows_ = 0;
+                sg.s->head_rows_ = 0;
+                sg.s->stale_ = false;
+            }
         }
-    } catch (const std::exception& e) {
-        scan_fork_ = -1;
-        prompt_->hold(false);
-        cudaSetDevice(m_.device());
-        return {model::Status::Error, std::string("mistral5: ") + e.what()};
+
+        remaining = std::move(next_wave);
     }
     return {};
 }
@@ -456,6 +627,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                     model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+    m_.end_extra_prefill_lanes(true);
     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
     const int E = g_.n_embd;
     std::vector<float> brk((size_t) E), end((size_t) E);
