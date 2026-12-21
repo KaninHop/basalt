@@ -704,6 +704,27 @@ void warm_bf16_gemv_kernels() {
     WARM_MMVF(32); WARM_MMVF(64); WARM_MMVF(96); WARM_MMVF(128);
     WARM_MMVF(160); WARM_MMVF(192); WARM_MMVF(224); WARM_MMVF(256);
 #undef WARM_MMVF
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_multi_kernel<256, 4, 2, 6, true>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_multi_kernel<192, 4, 2, 2>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 1, 1, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 1, 2, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 1, 4, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 1, 9, 3>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 1, 8, 4>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 2, 1, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 2, 2, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 2, 4, 4>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 2, 9, 3>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<192, 2, 8, 4>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 1, 1>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 2, 2>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 2, 4>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 4, 4>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 4, 8>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 5, 6>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 4, 2>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 9, 3>);
+    (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_xs_kernel<256, 6, 8, 2>);
     (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<8>);
     (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<16>);
     (void) cudaFuncGetAttributes(&fa, bf16_f32_mmvf_x2048_kernel<32>);

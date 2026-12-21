@@ -846,12 +846,26 @@ void warm_mxfp8_mmvq_kernels() {
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 32, false, 8>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 32, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 16, 1536>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 8>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 16, 3072>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 16>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 8, false, 16>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 32, false, 16>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 16, false, 16>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 8, false, 16>);
     (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 4, 8, false, 16>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 1, 16, false, 16, 0, true>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 2, 16, false, 16, 0, true>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_relu2_q8_1_kernel<1, 16, 1>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_relu2_q8_1_kernel<2, 16, 1>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_relu2_q8_1_kernel<1, 8, 1>);
+    (void) cudaFuncGetAttributes(&fa, mx_mmvq_relu2_q8_1_kernel<2, 8, 1>);
+    (void) cudaFuncGetAttributes(&fa, pair_down<2048>);
+    (void) cudaFuncGetAttributes(&fa, pair_down<4096>);
+    (void) cudaFuncGetAttributes(&fa, pair_down<6144>);
+    (void) cudaFuncGetAttributes(&fa, pair_down<12288>);
     (void) cudaGetLastError();
 }
 
