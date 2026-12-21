@@ -1473,7 +1473,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.peer_no_stage = tp_peer_ep_no_stage_;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    s.sparse_down = true;
+    bool any_non_sm120 = false;
+    for (const auto& card : req.gpus.cards)
+        if (card.info.cc_major < 12) any_non_sm120 = true;
+    s.sparse_down = !any_non_sm120;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

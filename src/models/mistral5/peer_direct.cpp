@@ -465,6 +465,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     const size_t q8 = (size_t) p.rcap * (size_t) (p.LT / 32) * 36;
     p.L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(p.L, g.clamp);
+    p.L.colmajor_down = tier.sparse_down();
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
               cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess;

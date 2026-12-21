@@ -1305,6 +1305,7 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
     const int main_dev = m_.device();
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
 
+    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     for (int r0 = 0; r0 < rows; r0 += ep_chunk_) {
         const int n = std::min(ep_chunk_, rows - r0);
         const int pairs = n * k;
@@ -1427,7 +1428,7 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
                 filter_owner_ids(p.ids, p.mask + (size_t) l * NE, (uint8_t) (c + 1), p.ids_filt, pairs, p.st);
                 expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                 reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, n,
-                                p.ids_filt, n, (int64_t) pairs, p.out, p.st);
+                                p.ids_filt, n, (int64_t) pairs, p.out, p.st, colmajor_dn);
                 if (ep_bf16_pull) {
                     weighted_sum_masked_bf16(p.out, p.rw, p.ids_filt, n, k, LT, reinterpret_cast<uint16_t*>(p.part), p.st);
                 } else {
@@ -1443,7 +1444,7 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
         filter_owner_ids(ids_s, ep_mask_ + (size_t) l * NE, 0, ep_ids_main_, pairs, st);
         expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_slice, n,
-                        ep_ids_main_, n, (int64_t) pairs, out, st);
+                        ep_ids_main_, n, (int64_t) pairs, out, st, colmajor_dn);
         weighted_sum_masked(out, rw_s, ep_ids_main_, n, k, LT, ep_part_main_ + (size_t) r0 * LT, st);
 
         // Join all peer cards' weighted [n][LT] partial sums onto Rank 0's sum.
