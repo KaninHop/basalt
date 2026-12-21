@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -21,10 +22,90 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 // The MTP caches of positions pos0 .. pos0 + rows: row i reads the embedding of next[i] and the final state h[i].
-bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
-    const MtpWeights& mt = *m_.mtp();
+bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err,
+                          const float* const* h_tp) {
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
+    if (m_.tp_mtp_sharded()) {
+        const int N = m_.tp_size();
+        const int mtp_st = g_.sdsa_layers();
+        const int64_t qh = ((int64_t) g_.n_head * g_.head_dim) / N;
+        const int64_t kwr = ((int64_t) g_.idx_dim + g_.idx_heads + 15) / 16 * 16;
+        void* vst[TpAllReduce::kMaxRanks] = {stream_};
+        for (int r = 1; r < N; ++r) vst[r] = m_.tp_stream(r);
+        BatchScratch& b = m_.batch();
+        for (int r0 = 0; r0 < rows; r0 += w.R) {
+            const int n = std::min(w.R, rows - r0);
+            int stage_slot = 0;
+            if (chunk) {
+                prompt_->stage(next + r0, n, pos0 + r0, stream_);
+            } else {
+                stage(w, next + r0, n, pos0 + r0);
+                stage_slot = (int) ((stage_n_ - 1) % kStage);
+            }
+            const int32_t* io_src = io_h_ + (size_t) stage_slot * 2 * kRows;
+            if (!h_tp) {
+                for (int r = 1; r < N; ++r) {
+                    TpWork& tw = chunk ? prompt_->tp_work(r) : b.tp_solo[r];
+                    cudaMemcpyPeerAsync(tw.hn, m_.tp_dev(r), h + (size_t) r0 * E, m_.tp_dev(0),
+                                        (size_t) n * (size_t) E * 4, stream_);
+                }
+                m_.tp_ar()->sync_rank0_to_peers(vst);
+            }
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                const cudaStream_t st = r == 0 ? stream_ : m_.tp_stream(r);
+                const MtpWeights& mt = m_.tp_mtp(r);
+                TpWork* tw = r == 0 ? nullptr : (chunk ? &prompt_->tp_work(r) : &b.tp_solo[r]);
+                if (r >= 1) {
+                    if (chunk) {
+                        prompt_->tp_stage_tokens(r, n, st);
+                    } else {
+                        cudaMemcpyAsync(tw->io, io_src, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(tw->io + tw->R, io_src + w.R, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+                    }
+                }
+                const int32_t* tok_r = r == 0 ? w.io : tw->io;
+                const int32_t* pos_r = r == 0 ? (w.io + w.R) : (tw->io + tw->R);
+                const float* hr = h_tp ? (h_tp[r] + (size_t) r0 * E) : (r == 0 ? (h + (size_t) r0 * E) : tw->hn);
+                // On chunk && r >= 1, tw->hn aliases tw->xa/xf, so use streams/upd/streams+R*E to avoid overwriting hr.
+                float* xr = r == 0 ? w.xr : (chunk ? tw->streams : tw->upd);
+                float* xf = r == 0 ? w.xf : (chunk ? tw->upd : tw->xf);
+                float* xa = r == 0 ? w.xa : (chunk ? (tw->streams + (size_t) tw->R * E) : tw->xa);
+                float* proj = r == 0 ? w.proj : tw->proj;
+                float* kw = r == 0 ? w.kw : tw->kw;
+                embed_rows(m_.embedding(), tok_r, n, E, xr, st);
+                mtp_concat(xr, hr, mt.enorm, mt.hnorm, g_.rms_eps, n, E, proj, st);
+                if (r == 0) {
+                    mx8(w, mt.eh, proj, n, xf);
+                    bk::rms_norm_rows(xf, mt.attn_norm, n, E, g_.rms_eps, xa, st);
+                    mx8(w, mt.sdsa.qkv, xa, n, proj);
+                    bf16(mt.sdsa.idx_kw.w, kwr, E, xa, n, kw, kwr);
+                } else if (chunk) {
+                    prompt_->tp_mx8(r, mt.eh, proj, n, xf, st);
+                    bk::rms_norm_rows(xf, mt.attn_norm, n, E, g_.rms_eps, xa, st);
+                    prompt_->tp_mx8(r, mt.sdsa.qkv, xa, n, proj, st);
+                    prompt_->tp_bf16(r, mt.sdsa.idx_kw.w, kwr, E, xa, n, kw, kwr, st);
+                } else {
+                    bk::native_quantize_q8_1(proj, tw->xq, (int) mt.eh.K, n, st);
+                    bk::native_mxfp8_mmvq(mt.eh.w, tw->xq, xf, (int) mt.eh.K, (int) mt.eh.rows, n, st);
+                    bk::rms_norm_rows(xf, mt.attn_norm, n, E, g_.rms_eps, xa, st);
+                    bk::native_quantize_q8_1(xa, tw->xq, (int) mt.sdsa.qkv.K, n, st);
+                    bk::native_mxfp8_mmvq(mt.sdsa.qkv.w, tw->xq, proj, (int) mt.sdsa.qkv.K, (int) mt.sdsa.qkv.rows, n, st);
+                    bk::bf16_gemv_fp32_mmvf_multi(xa, E, mt.sdsa.idx_kw.w, kw, kwr, E, kwr, n, st);
+                }
+                const SdsaCache& sc = tp_caches_[r][(size_t) mtp_st];
+                const int64_t ld = mt.sdsa.qkv.rows;
+                kv_store_split(proj + qh, proj + qh + g_.head_dim, ld, pos_r, n, sc, r, N, st);
+                idx_prepare_split(nullptr, kw, kwr, mt.sdsa.k_norm, mt.sdsa.k_norm_b, g_.idx_eps, pos_r, n, 0, 1.f, sc,
+                                  nullptr, nullptr, r, N, st);
+            }
+            cudaSetDevice(m_.device());
+            m_.tp_ar()->sync_peers_to_rank0(vst);
+        }
+        return check(err);
+    }
+    const MtpWeights& mt = *m_.mtp();
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
@@ -79,11 +160,67 @@ bool Session::history_flush(std::string& err) {
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
     try {
-        embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
-        mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
-        mx8(w, mt.eh, w.proj, rows, w.xf);
-        bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
-        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
+        if (m_.tp_mtp_sharded()) {
+            const int N = m_.tp_size();
+            const int mtp_st = g_.sdsa_layers();
+            const int64_t qh = ((int64_t) g_.n_head * g_.head_dim) / N;
+            const int64_t kwr = ((int64_t) g_.idx_dim + g_.idx_heads + 15) / 16 * 16;
+            const size_t li = (size_t) mtp_st * kBatchCap;
+            void* vst[TpAllReduce::kMaxRanks] = {stream_};
+            for (int r = 1; r < N; ++r) {
+                vst[r] = m_.tp_stream(r);
+                cudaMemcpyPeerAsync(b.tp_dr[r].hin, m_.tp_dev(r), b.dr.cat, m_.tp_dev(0),
+                                    (size_t) rows * (size_t) E * 4, stream_);
+            }
+            m_.tp_ar()->sync_rank0_to_peers(vst);
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                const cudaStream_t st = r == 0 ? stream_ : m_.tp_stream(r);
+                const MtpWeights& mr = m_.tp_mtp(r);
+                TpWork* tw = r == 0 ? nullptr : &b.tp_batch[r];
+                if (r >= 1) {
+                    cudaMemcpyAsync(tw->io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(tw->io + tw->R, io + w.R, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+                }
+                const int32_t* tok_r = r == 0 ? w.io : tw->io;
+                const int32_t* pos_r = r == 0 ? (w.io + w.R) : (tw->io + tw->R);
+                const float* hr = r == 0 ? b.dr.cat : b.tp_dr[r].hin;
+                float* xr = r == 0 ? w.xr : tw->upd;
+                float* xf = r == 0 ? w.xf : tw->xf;
+                float* xa = r == 0 ? w.xa : tw->xa;
+                float* proj = r == 0 ? w.proj : tw->proj;
+                float* kw = r == 0 ? w.kw : tw->kw;
+                float* cat = r == 0 ? w.proj : b.tp_dr[r].cat;
+                embed_rows(m_.embedding(), tok_r, rows, E, xr, st);
+                mtp_concat(xr, hr, mr.enorm, mr.hnorm, g_.rms_eps, rows, E, cat, st);
+                if (r == 0) {
+                    mx8(w, mr.eh, cat, rows, xf);
+                    bk::rms_norm_rows(xf, mr.attn_norm, rows, E, g_.rms_eps, xa, st);
+                    mx8(w, mr.sdsa.qkv, xa, rows, proj);
+                    bf16(mr.sdsa.idx_kw.w, kwr, E, xa, rows, kw, kwr);
+                } else {
+                    bk::native_quantize_q8_1(cat, tw->xq, (int) mr.eh.K, rows, st);
+                    bk::native_mxfp8_mmvq(mr.eh.w, tw->xq, xf, (int) mr.eh.K, (int) mr.eh.rows, rows, st);
+                    bk::rms_norm_rows(xf, mr.attn_norm, rows, E, g_.rms_eps, xa, st);
+                    bk::native_quantize_q8_1(xa, tw->xq, (int) mr.sdsa.qkv.K, rows, st);
+                    bk::native_mxfp8_mmvq(mr.sdsa.qkv.w, tw->xq, proj, (int) mr.sdsa.qkv.K, (int) mr.sdsa.qkv.rows, rows, st);
+                    bk::bf16_gemv_fp32_mmvf_multi(xa, E, mr.sdsa.idx_kw.w, kw, kwr, E, kwr, rows, st);
+                }
+                const SdsaCache& c0 = segs_[0].s->tp_caches_[r][(size_t) mtp_st];
+                const int64_t ld = mr.sdsa.qkv.rows;
+                kv_store_rows_split(proj + qh, proj + qh + g_.head_dim, ld, pos_r, rows, b.tp_sdsa[r].row_kv + li, c0, r, N, st);
+                idx_prepare_rows_split(nullptr, kw, kwr, mr.sdsa.k_norm, mr.sdsa.k_norm_b, g_.idx_eps, pos_r, rows, 0, 1.f,
+                                       b.tp_sdsa[r].row_ik + li, c0, nullptr, nullptr, r, N, st);
+            }
+            cudaSetDevice(m_.device());
+            m_.tp_ar()->sync_peers_to_rank0(vst);
+        } else {
+            embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+            mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
+            mx8(w, mt.eh, w.proj, rows, w.xf);
+            bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
+            sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
+        }
     } catch (const std::exception& e) {
         segs_.clear();
         err = e.what();
@@ -144,6 +281,188 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
         bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
         bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
+    }
+}
+
+void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
+    const int N = m_.tp_size();
+    const int E = g_.n_embd;
+    const int S = solo ? 1 : m_.batch_rows();
+    const int mtp_st = g_.sdsa_layers();
+    const float eps = g_.rms_eps;
+    BatchScratch& b = m_.batch();
+    Work& w = solo ? ds_.w : b.w;
+    const MtpWeights& mt0 = m_.tp_mtp(0);
+    TpAllReduce* tp_ar = m_.tp_ar();
+
+    TpRunCtx ctx;
+    ctx.lane = 0;
+    ctx.prompt = prompt_;
+    ctx.tp_ar = tp_ar;
+    ctx.st[0] = stream_;
+    for (int r = 1; r < N; ++r) ctx.st[r] = m_.tp_stream(r);
+    ctx.side = side_;
+    ctx.fork_ev = fork_ev_;
+    ctx.join_ev = join_ev_;
+    ctx.tp_sdsa = b.tp_sdsa;
+    ctx.row_dwm = b.row_dwm;
+    ctx.tp_merged_cand = b.tp_merged_cand;
+    ctx.tp_cand_stage0 = b.tp_cand_stage0;
+    ctx.tp_cand_cnt_stage0 = b.tp_cand_cnt_stage0;
+    ctx.segs = &segs_;
+    ctx.row_kv_stride = kBatchCap;
+    ctx.batch_dwm_any = false;
+    ctx.batch_dwm_all = false;
+    ctx.ragged_prompt = false;
+    ctx.scan_fork = -1;
+
+    TpWork* tw[TpAllReduce::kMaxRanks] = {};
+    cudaStream_t st[TpAllReduce::kMaxRanks] = {stream_};
+    void* vst[TpAllReduce::kMaxRanks] = {stream_};
+    float* upd_p[TpAllReduce::kMaxRanks] = {w.upd};
+    const float* upd_cp[TpAllReduce::kMaxRanks] = {w.upd};
+    const SdsaWeights* sdsa_ov[TpAllReduce::kMaxRanks] = {&mt0.sdsa};
+    for (int r = 1; r < N; ++r) {
+        tw[r] = solo ? &b.tp_solo[r] : &b.tp_batch[r];
+        st[r] = m_.tp_stream(r);
+        vst[r] = st[r];
+        upd_p[r] = tw[r]->upd;
+        upd_cp[r] = tw[r]->upd;
+        sdsa_ov[r] = &m_.tp_mtp(r).sdsa;
+    }
+
+    int32_t* io0 = solo ? ds_.io : b.dr.io;
+    float* hin0 = solo ? ds_.hin : b.dr.hin;
+    float* cat0 = solo ? ds_.cat : b.dr.cat;
+    float* x0 = solo ? ds_.x : b.dr.x;
+    float* res0 = solo ? ds_.res : b.dr.res;
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+
+    for (int j = 0; j < n; ++j) {
+        const int32_t* pos_ov[TpAllReduce::kMaxRanks] = {};
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const MtpWeights& mr = m_.tp_mtp(r);
+            int32_t* io_r = r == 0 ? io0 : b.tp_dr[r].io;
+            pos_ov[r] = io_r + (size_t) j * S;
+            const int32_t* tok_r = io_r + (size_t) (kMaxDrafts + j) * S;
+            float* hin_r = r == 0 ? hin0 : b.tp_dr[r].hin;
+            float* cat_r = r == 0 ? cat0 : b.tp_dr[r].cat;
+            float* x_r = r == 0 ? x0 : b.tp_dr[r].x;
+            float* xa_r = r == 0 ? w.xa : tw[r]->xa;
+            float* hn_r = r == 0 ? w.hn : tw[r]->hn;
+            embed_rows(m_.embedding(), tok_r, rows, E, xa_r, st[r]);
+            mtp_concat(xa_r, j == 0 ? hin_r : hn_r, mr.enorm, mr.hnorm, eps, rows, E, cat_r, st[r]);
+            if (r == 0) {
+                mx8(w, mr.eh, cat_r, rows, x_r);
+            } else {
+                bk::native_quantize_q8_1(cat_r, tw[r]->xq, (int) mr.eh.K, rows, st[r]);
+                bk::native_mxfp8_mmvq(mr.eh.w, tw[r]->xq, x_r, (int) mr.eh.K, (int) mr.eh.rows, rows, st[r]);
+            }
+        }
+        cudaSetDevice(m_.device());
+        bk::rms_norm_rows(x0, mt0.moe.norm, rows, E, eps, w.xr, st[0]);
+        const bool pre_q = moe_route(w, mt0.moe, w.xr, rows, false);
+        cudaEventRecord(fork_ev_, st[0]);
+        cudaStreamWaitEvent(side_, fork_ev_, 0);
+        std::swap(stream_, side_);
+        {
+            const bk::PdlScope pdl(true, true);
+            decode_own(w, mt0.moe, rows, pre_q);
+        }
+        std::swap(stream_, side_);
+        cudaEventRecord(join_ev_, side_);
+
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const MtpWeights& mr = m_.tp_mtp(r);
+            float* x_r = r == 0 ? x0 : b.tp_dr[r].x;
+            float* xa_r = r == 0 ? w.xa : tw[r]->xa;
+            void* xq_r = r == 0 ? w.xq : tw[r]->xq;
+            bk::rms_norm_rows(x_r, mr.attn_norm, rows, E, eps, xa_r, st[r]);
+            bk::native_quantize_q8_1(xa_r, xq_r, E, rows, st[r]);
+        }
+        cudaSetDevice(m_.device());
+        sdsa_tp_ctx(ctx, w, -1, mtp_st, rows, keys, /*chunk=*/false, /*batch=*/!solo, sdsa_ov, pos_ov);
+
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const MtpWeights& mr = m_.tp_mtp(r);
+            float* x_r = r == 0 ? x0 : b.tp_dr[r].x;
+            float* res_r = r == 0 ? res0 : b.tp_dr[r].res;
+            float* xf_r = r == 0 ? w.xf : tw[r]->xf;
+            float* upd_r = upd_p[r];
+            add(x_r, upd_r, res_r, (int64_t) rows * E, st[r]);
+            bk::rms_norm_rows(res_r, mr.ffn_norm, rows, E, eps, xf_r, st[r]);
+            if (r == 0) {
+                shared_expert(w, mr.moe, xf_r, rows, upd_r, false);
+            } else {
+                TpWork& t = *tw[r];
+                bk::native_quantize_q8_1(xf_r, t.xq, E, rows, st[r]);
+                bk::native_mxfp8_mmvq(mr.moe.sh_up.w, t.xq, t.ffh, (int) mr.moe.sh_up.K, (int) mr.moe.sh_up.rows, rows, st[r]);
+                relu2_q8_1(t.ffh, t.ffh, t.xq, (int64_t) rows * mr.moe.sh_up.rows, g_.clamp, st[r]);
+                bk::native_mxfp8_mmvq(mr.moe.sh_down.w, t.xq, upd_r, (int) mr.moe.sh_down.K, (int) mr.moe.sh_down.rows, rows, st[r]);
+            }
+        }
+        cudaSetDevice(m_.device());
+        cudaStreamWaitEvent(st[0], join_ev_, 0);
+        moe_finish(w, mt0.moe, rows, false, w.routed);
+        const float* extra_p[TpAllReduce::kMaxRanks] = {w.routed, nullptr, nullptr, nullptr};
+        tp_ar->allreduce(upd_cp, extra_p, upd_p, vst, (int64_t) rows * E);
+
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const MtpWeights& mr = m_.tp_mtp(r);
+            float* res_r = r == 0 ? res0 : b.tp_dr[r].res;
+            float* upd_r = upd_p[r];
+            float* hn_r = r == 0 ? w.hn : tw[r]->hn;
+            add(upd_r, res_r, upd_r, (int64_t) rows * E, st[r]);
+            bk::rms_norm_rows(upd_r, mr.norm, rows, E, eps, hn_r, st[r]);
+        }
+        cudaSetDevice(m_.device());
+
+        const Mx8& head = m_.draft_head();
+        int32_t* pick = io0 + (size_t) (kMaxDrafts + 1 + j) * S;
+        if (solo) {
+            float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+            bk::native_quantize_q8_1(w.hn, w.xq, E, 1, st[0]);
+            bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, pick,
+                               m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, st[0]);
+        } else {
+            if (m_.tp_dhead_sharded()) {
+                const float* lg_cp[TpAllReduce::kMaxRanks] = {};
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    const Mx8& hm = m_.tp_draft_head(r);
+                    if (r == 0) {
+                        mx8(w, hm, w.hn, rows, b.tp_logits[0]);
+                    } else {
+                        bk::native_quantize_q8_1(tw[r]->hn, tw[r]->xq, (int) hm.K, rows, st[r]);
+                        bk::native_mxfp8_mmvq(hm.w, tw[r]->xq, b.tp_logits[r], (int) hm.K, (int) hm.rows, rows, st[r]);
+                    }
+                    lg_cp[r] = b.tp_logits[r];
+                }
+                cudaSetDevice(m_.device());
+                tp_ar->gather_rows_2d(lg_cp, b.logits, vst, rows, head.rows / N);
+            } else {
+                mx8(w, head, w.hn, rows, b.logits);
+            }
+            float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;
+            if (!(m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, st[0]))) {
+                if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
+                bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, st[0]);
+                bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, st[0]);
+            }
+        }
+        if (j + 1 < n) {
+            for (int r = 1; r < N; ++r) {
+                cudaMemcpyPeerAsync(b.tp_dr[r].io + (size_t) (kMaxDrafts + 1 + j) * S, m_.tp_dev(r),
+                                    pick, m_.tp_dev(0), (size_t) rows * 4, st[0]);
+            }
+            tp_ar->sync_rank0_to_peers(vst);
+        }
     }
 }
 
@@ -229,7 +548,25 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (!m_.experts()->begin_window(stream_, err)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
-        draft_rows(rows, most, most_keys);
+        if (m_.tp_mtp_sharded()) {
+            const int N = m_.tp_size();
+            void* vst[TpAllReduce::kMaxRanks] = {stream_};
+            for (int r = 1; r < N; ++r) {
+                vst[r] = m_.tp_stream(r);
+                cudaSetDevice(m_.tp_dev(r));
+                cudaMemcpyAsync(b.tp_dr[r].io, b.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice,
+                                m_.tp_stream(r));
+            }
+            cudaSetDevice(m_.device());
+            for (int r = 1; r < N; ++r) {
+                cudaMemcpyPeerAsync(b.tp_dr[r].hin, m_.tp_dev(r), b.dr.hin, m_.tp_dev(0),
+                                    (size_t) rows * (size_t) g_.n_embd * 4, stream_);
+            }
+            m_.tp_ar()->sync_rank0_to_peers(vst);
+            draft_rows_tp(rows, most, most_keys, /*solo=*/false);
+        } else {
+            draft_rows(rows, most, most_keys);
+        }
     } catch (const std::exception& e) {
         return fail(e.what());
     }
@@ -315,17 +652,34 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
         const bk::PdlScope pdl(true, true);
-        auto it = ds_.graphs.find(key);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second) {
-            draft_chain(n, keys);
+        if (m_.tp_mtp_sharded()) {
+            const int N = m_.tp_size();
+            BatchScratch& b = m_.batch();
+            void* vst[TpAllReduce::kMaxRanks] = {stream_};
+            for (int r = 1; r < N; ++r) {
+                vst[r] = m_.tp_stream(r);
+                cudaSetDevice(m_.tp_dev(r));
+                cudaMemcpyAsync(b.tp_dr[r].io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, m_.tp_stream(r));
+            }
+            cudaSetDevice(m_.device());
+            for (int r = 1; r < N; ++r) {
+                cudaMemcpyPeerAsync(b.tp_dr[r].hin, m_.tp_dev(r), ds_.hin, m_.tp_dev(0), (size_t) g_.n_embd * 4, stream_);
+            }
+            m_.tp_ar()->sync_rank0_to_peers(vst);
+            draft_rows_tp(1, n, keys, /*solo=*/true);
         } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(key, std::move(gr));
+            auto it = ds_.graphs.find(key);
+            if (it != ds_.graphs.end()) {
+                if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            } else if (ds_.direct.insert(key).second) {
+                draft_chain(n, keys);
+            } else {
+                core::CapturedGraph gr;
+                if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                draft_chain(n, keys);
+                if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                ds_.graphs.emplace(key, std::move(gr));
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

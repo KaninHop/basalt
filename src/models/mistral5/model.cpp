@@ -288,6 +288,25 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     }
     dhead_ = {w, n, K};
     dmap_ = map;
+    if (tp_mtp_sharded_ && (n % (16 * tp_size_) == 0)) {
+        const int64_t sh_rows = n / tp_size_;
+        const uint64_t sh_bytes = mx8_bytes(sh_rows, K);
+        tp_dhead_[0] = {w, sh_rows, K};
+        bool ok_sh = true;
+        for (int r = 1; r < tp_size_; ++r) {
+            auto* pw = static_cast<uint8_t*>(device_buf_on(r, sh_bytes));
+            if (!pw) {
+                ok_sh = false;
+                break;
+            }
+            tp_dhead_[r] = {pw, sh_rows, K};
+        }
+        tp_dhead_sharded_ = ok_sh;
+        if (tp_dhead_sharded_) {
+            basalt::log::info("basalt mistral5", "TP=%d draft head sharded (%lld rows/rank, %.1f MiB each on peers)",
+                              tp_size_, (long long) sh_rows, (double) sh_bytes / 1048576.0);
+        }
+    }
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
     return true;
@@ -316,6 +335,17 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
         kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
     }
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
+    if (tp_dhead_sharded_ && dmap_) {
+        const int64_t sh_rows = dhead_.rows / tp_size_;
+        for (int r = 1; r < tp_size_; ++r) {
+            const int64_t r0 = (int64_t) r * sh_rows, r1 = r0 + sh_rows;
+            const int64_t ov0 = std::max(at, r0), ov1 = std::min(at + k, r1);
+            if (ov0 < ov1) {
+                cudaMemcpyPeerAsync(const_cast<uint8_t*>(tp_dhead_[r].w) + (ov0 - r0) * rb, tp_dev_[r],
+                                    dhead_.w + ov0 * rb, device_, (size_t) (ov1 - ov0) * (size_t) rb, s);
+            }
+        }
+    }
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
@@ -549,8 +579,8 @@ bool Mistral5Model::gdp_tp_n(const std::string& b, core::LoadPlan& reads, int fi
     return true;
 }
 
-bool Mistral5Model::sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
-                              std::vector<ColShard>& shards, std::string& err) {
+bool Mistral5Model::sdsa_tp_w(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights* sw[TpAllReduce::kMaxRanks],
+                               std::vector<ColShard>& shards, std::string& err) {
     const Geometry& g = pack_.geo;
     const int N = tp_size_;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
@@ -567,7 +597,7 @@ bool Mistral5Model::sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int f
     }
     Mx8 out_m[TpAllReduce::kMaxRanks];
     for (int r = 0; r < N; ++r) {
-        SdsaWeights& w = bw[r]->sdsa;
+        SdsaWeights& w = *sw[r];
         // attn_qkv: [Q_r (qh) | K (head_dim) | V (head_dim)] x E (MXFP8)
         void* pqkv = device_buf_on(r, (uint64_t) (qh + kv_rows) * row_b);
         if (!pqkv) {
@@ -615,23 +645,30 @@ bool Mistral5Model::sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int f
             return false;
     }
     if (!mx8_col_shard_n(b + "attn_out", E, qd, out_m, shards, err)) return false;
-    for (int r = 0; r < N; ++r) bw[r]->sdsa.out = out_m[r];
+    for (int r = 0; r < N; ++r) sw[r]->out = out_m[r];
     return true;
 }
 
-bool Mistral5Model::moe_tp_n(const std::string& b, int layer, core::LoadPlan& reads, int file,
-                             BlockWeights* bw[TpAllReduce::kMaxRanks], std::vector<ColShard>& shards, std::string& err) {
+bool Mistral5Model::sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
+                              std::vector<ColShard>& shards, std::string& err) {
+    SdsaWeights* sw[TpAllReduce::kMaxRanks] = {};
+    for (int r = 0; r < tp_size_; ++r) sw[r] = &bw[r]->sdsa;
+    return sdsa_tp_w(b, reads, file, sw, shards, err);
+}
+
+bool Mistral5Model::moe_tp_w(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights* mw[TpAllReduce::kMaxRanks],
+                             std::vector<ColShard>& shards, std::string& err) {
     const Geometry& g = pack_.geo;
     const int N = tp_size_;
     const int64_t E = g.n_embd, LT = g.n_latent;
-    for (int r = 0; r < N; ++r) bw[r]->moe.layer = layer;
+    for (int r = 0; r < N; ++r) mw[r]->layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     if (sf <= 0 || sf % (128 * N) != 0) {
         err = b + "shexp_up shape invalid for TP=" + std::to_string(N);
         return false;
     }
-    MoeWeights& w0 = bw[0]->moe;
+    MoeWeights& w0 = *mw[0];
     if (!(w0.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) ||
         !(w0.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) ||
         !(w0.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) ||
@@ -642,11 +679,18 @@ bool Mistral5Model::moe_tp_n(const std::string& b, int layer, core::LoadPlan& re
     const int64_t sf_h = sf / N;
     Mx8 dn_m[TpAllReduce::kMaxRanks];
     for (int r = 0; r < N; ++r) {
-        if (!mx8_row_slice_on(r, b + "shexp_up", sf, r * sf_h, sf_h, E, reads, file, bw[r]->moe.sh_up, err)) return false;
+        if (!mx8_row_slice_on(r, b + "shexp_up", sf, r * sf_h, sf_h, E, reads, file, mw[r]->sh_up, err)) return false;
     }
     if (!mx8_col_shard_n(b + "shexp_down", E, sf, dn_m, shards, err)) return false;
-    for (int r = 0; r < N; ++r) bw[r]->moe.sh_down = dn_m[r];
+    for (int r = 0; r < N; ++r) mw[r]->sh_down = dn_m[r];
     return true;
+}
+
+bool Mistral5Model::moe_tp_n(const std::string& b, int layer, core::LoadPlan& reads, int file,
+                             BlockWeights* bw[TpAllReduce::kMaxRanks], std::vector<ColShard>& shards, std::string& err) {
+    MoeWeights* mw[TpAllReduce::kMaxRanks] = {};
+    for (int r = 0; r < tp_size_; ++r) mw[r] = &bw[r]->moe;
+    return moe_tp_w(b, layer, reads, file, mw, shards, err);
 }
 
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
@@ -985,18 +1029,88 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
     }
     // the MTP block: drafts with --spec 2 or more
+    tp_mtp_sharded_ = false;
+    tp_dhead_sharded_ = false;
     if (g.mtp_layers > 0 && req.spec >= 2) {
-        MtpWeights& m = mtp_w_;
+        const char* tpm_env = std::getenv("MISTRAL5_TP_MTP");
+        tp_mtp_sharded_ = tp_size_ > 1 && tp_sdsa_sharded_ && !(tpm_env && std::strcmp(tpm_env, "0") == 0);
         const std::string b = "mtp.";
-        auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
-        if (!(m.enorm = S("enorm", (uint64_t) E)) || !(m.hnorm = S("hnorm", (uint64_t) E)) || !(m.norm = S("norm", (uint64_t) E)) ||
-            !(m.attn_norm = S("attn_norm", (uint64_t) E)) || !(m.ffn_norm = S("ffn_norm", (uint64_t) E)) ||
-            !mx8(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
-            !moe(b, g.n_moe, reads, file, m.moe, err))
-            return fail(err);
+        if (tp_mtp_sharded_) {
+            MtpWeights* mw_arr[TpAllReduce::kMaxRanks] = {};
+            SdsaWeights* sw_arr[TpAllReduce::kMaxRanks] = {};
+            MoeWeights* mo_arr[TpAllReduce::kMaxRanks] = {};
+            for (int r = 0; r < tp_size_; ++r) {
+                mw_arr[r] = (r == 0) ? &mtp_w_ : &tp_mtp_w_[r];
+                sw_arr[r] = &mw_arr[r]->sdsa;
+                mo_arr[r] = &mw_arr[r]->moe;
+            }
+            std::vector<ColShard> mtp_col_shards;
+            for (int r = 0; r < tp_size_; ++r) {
+                MtpWeights& mr = *mw_arr[r];
+                if (!(mr.enorm = small_on(r, b + "enorm", (uint64_t) E, reads, file, err)) ||
+                    !(mr.hnorm = small_on(r, b + "hnorm", (uint64_t) E, reads, file, err)) ||
+                    !(mr.norm = small_on(r, b + "norm", (uint64_t) E, reads, file, err)) ||
+                    !(mr.attn_norm = small_on(r, b + "attn_norm", (uint64_t) E, reads, file, err)) ||
+                    !(mr.ffn_norm = small_on(r, b + "ffn_norm", (uint64_t) E, reads, file, err)) ||
+                    !mx8_row_slice_on(r, b + "eh_proj", E, 0, E, 2 * E, reads, file, mr.eh, err))
+                    return fail(err);
+            }
+            if (!sdsa_tp_w(b, reads, file, sw_arr, mtp_col_shards, err) ||
+                !moe_tp_w(b, g.n_moe, reads, file, mo_arr, mtp_col_shards, err))
+                return fail(err);
+            const int fd = fd_;
+            const int N = tp_size_;
+            int devs[TpAllReduce::kMaxRanks] = {};
+            for (int r = 0; r < N; ++r) devs[r] = tp_dev_[r];
+            reads.after_reads([fd, N, devs, shards = std::move(mtp_col_shards)](std::string& e) -> bool {
+                std::vector<uint8_t> buf;
+                int prev = 0;
+                cudaGetDevice(&prev);
+                for (const ColShard& cs : shards) {
+                    const uint64_t full_row_b = mx8_bytes(1, cs.full_K);
+                    const uint64_t part_row_b = mx8_bytes(1, cs.full_K / N);
+                    const uint64_t total_b = (uint64_t) cs.rows * full_row_b;
+                    if (buf.size() < total_b) buf.resize(total_b);
+                    uint64_t got = 0;
+                    while (got < total_b) {
+                        const int64_t n = platform::pread(fd, buf.data() + got, (size_t) (total_b - got), cs.off + got);
+                        if (n <= 0) {
+                            cudaSetDevice(prev);
+                            e = "mistral5 TP=" + std::to_string(N) + ": failed reading column-sharded MTP tensor";
+                            return false;
+                        }
+                        got += (uint64_t) n;
+                    }
+                    for (int r = 0; r < N; ++r) {
+                        cudaSetDevice(devs[r]);
+                        const cudaError_t ce = cudaMemcpy2D(cs.dst[r], part_row_b, buf.data() + (size_t) r * part_row_b,
+                                                            full_row_b, part_row_b, (size_t) cs.rows, cudaMemcpyHostToDevice);
+                        if (ce != cudaSuccess) {
+                            cudaSetDevice(prev);
+                            e = std::string("mistral5 TP MTP shard copy failed: ") + cudaGetErrorString(ce);
+                            return false;
+                        }
+                    }
+                }
+                cudaSetDevice(prev);
+                return true;
+            });
+            basalt::log::info("basalt mistral5",
+                              "TP=%d Split-KV MTP enabled (sharded SDSA + Shared Expert + Split-KV MTP cache; replicated eh_proj)",
+                              tp_size_);
+        } else {
+            MtpWeights& m = mtp_w_;
+            auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
+            if (!(m.enorm = S("enorm", (uint64_t) E)) || !(m.hnorm = S("hnorm", (uint64_t) E)) || !(m.norm = S("norm", (uint64_t) E)) ||
+                !(m.attn_norm = S("attn_norm", (uint64_t) E)) || !(m.ffn_norm = S("ffn_norm", (uint64_t) E)) ||
+                !mx8(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
+                !moe(b, g.n_moe, reads, file, m.moe, err))
+                return fail(err);
+        }
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
         if (!draft_vocab(err)) return fail(err);
+        if (!dmap_ && tp_mtp_sharded_ && tp_head_sharded_) tp_dhead_sharded_ = true;
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
         if (!basalt::kernels::mx_screen_supported((int) E) ||
@@ -1068,19 +1182,20 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
         kv_mult_ = std::clamp(kv_mult_, 1.0, (double) slots_);
     }
+    const uint64_t tp_cell_b = sdsa_cell_bytes(g, kv_) + (tp_mtp_sharded_ ? mtp_cell_bytes(g, kv_) : 0);
     const uint64_t base_r0_cells = tp_sdsa_sharded_
-                                       ? (sdsa_cell_bytes(g, kv_) * local_ctx + (mtp_ ? mtp_cell_bytes(g, kv_) * (uint64_t) want : 0))
+                                       ? (tp_cell_b * local_ctx + ((mtp_ && !tp_mtp_sharded_) ? mtp_cell_bytes(g, kv_) * (uint64_t) want : 0))
                                        : (cell_bytes(g, kv_, mtp_) * (uint64_t) want);
     const uint64_t cells = base_r0_cells + (uint64_t) slots_ * (4ull << 20);
     const uint64_t pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_));
     if (tp_sdsa_sharded_) {
-        const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
+        const uint64_t peer_cells = (uint64_t) ((double) (tp_cell_b * local_ctx) * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
         for (int r = 1; r < tp_size_; ++r) tp_kv_pool_[r].pool.set_budget(peer_cells);
         basalt::log::info("basalt mistral5",
-                          "Split-KV: %d ranks, local_ctx=%llu, kv_mult=%.2fx, peer KV pool=%.0f MiB each (rank 0 cells=%.0f MiB)",
+                          "Split-KV: %d ranks, local_ctx=%llu, kv_mult=%.2fx, peer KV pool=%.0f MiB each (rank 0 cells=%.0f MiB%s)",
                           tp_size_, (unsigned long long) local_ctx, kv_mult_, (double) peer_cells / 1048576.0,
-                          (double) pool_cells / 1048576.0);
+                          (double) pool_cells / 1048576.0, tp_mtp_sharded_ ? ", incl. MTP" : "");
     }
     const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_, tp_size_), slots_, req.diag_tier_frozen) +
                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
@@ -1165,9 +1280,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         int tp_peer_extra_mib = 180 + 50 * slots_;
         if (tp_sdsa_sharded_) {
             const uint64_t local_ctx = (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_);
-            const uint64_t peer_cells = (uint64_t) ((double) (sdsa_cell_bytes(g, kv_) * local_ctx) * kv_mult_) +
+            const uint64_t tp_cell_b = sdsa_cell_bytes(g, kv_) + (tp_mtp_sharded_ ? mtp_cell_bytes(g, kv_) : 0);
+            const uint64_t peer_cells = (uint64_t) ((double) (tp_cell_b * local_ctx) * kv_mult_) +
                                         (uint64_t) slots_ * (4ull << 20);
-            tp_peer_extra_mib = 40 * slots_ + 80 + (int) (peer_cells >> 20);
+            tp_peer_extra_mib = 40 * slots_ + 80 + (tp_mtp_sharded_ ? 64 : 0) + (int) (peer_cells >> 20);
         }
         if (s.peer_reserves_mib.size() < req.gpus.cards.size() - 1)
             s.peer_reserves_mib.resize(req.gpus.cards.size() - 1, std::max(req.peer_reserve_mib, 0));
@@ -1283,9 +1399,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
                                            2ull * (uint64_t) non_sm120_experts * slot;
         const uint64_t vision_room = (vis_.staged() && vis_.device() == device_) ? vis_.region_bytes() + (64ull << 20) : 0ull;
         const uint64_t transient_room = std::max(prompt_chunk_room, vision_room);
+        const uint64_t tp_cell_b = sdsa_cell_bytes(g, kv_) + (tp_mtp_sharded_ ? mtp_cell_bytes(g, kv_) : 0);
         const uint64_t base_r0_cells = tp_sdsa_sharded_
-                                           ? (sdsa_cell_bytes(g, kv_) * (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_) +
-                                              (mtp_ ? mtp_cell_bytes(g, kv_) * (uint64_t) ctx_ : 0))
+                                           ? (tp_cell_b * (uint64_t) ((ctx_ + tp_size_ - 1) / tp_size_) +
+                                              ((mtp_ && !tp_mtp_sharded_) ? mtp_cell_bytes(g, kv_) * (uint64_t) ctx_ : 0))
                                            : (cell_bytes(g, kv_, mtp_) * (uint64_t) ctx_);
         const uint64_t r0_pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
         const uint64_t r0_kv_budget = r0_pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_);
@@ -1373,6 +1490,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         }
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        if (tp_dhead_sharded_) {
+            const int64_t sh_rows = dhead_.rows / tp_size_;
+            const size_t sh_bytes = mx8_bytes(sh_rows, dhead_.K);
+            for (int r = 1; r < tp_size_; ++r) {
+                if (cudaMemcpyPeer(const_cast<uint8_t*>(tp_dhead_[r].w), tp_dev_[r],
+                                   dhead_.w + (size_t) r * sh_bytes, device_, sh_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return {model::Status::Error, "mistral5: failed mirroring draft head shard to peer GPU " + std::to_string(tp_dev_[r])};
+                }
+            }
+        }
     }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);

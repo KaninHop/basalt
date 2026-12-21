@@ -273,7 +273,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
 }
 
 bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs,
-                   bool tp_sdsa_sharded) {
+                   bool tp_sdsa_sharded, bool tp_mtp_sharded) {
     tw = TpWork{};
     tw.R = R;
     GdpShape gs = g.gdp;
@@ -288,8 +288,10 @@ bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk
     const int64_t kwr = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     const int64_t ff_shard = g.n_ff / tp_size;
     const int64_t wide_ff = std::max<int64_t>(ff_shard, 4096 / tp_size);
-    const int64_t wide_q8 = std::max<int64_t>({E, wide_ff, oc, tp_sdsa_sharded ? qh : (int64_t) 0});
-    const int64_t proj_cols = std::max<int64_t>(cc + oc, tp_sdsa_sharded ? (qh + kv_rows) : (int64_t) 0);
+    const int64_t wide_q8 = std::max<int64_t>({E, wide_ff, oc, tp_sdsa_sharded ? qh : (int64_t) 0,
+                                               tp_mtp_sharded ? 2 * E : (int64_t) 0});
+    const int64_t proj_cols = std::max<int64_t>({cc + oc, tp_sdsa_sharded ? (qh + kv_rows) : (int64_t) 0,
+                                                 tp_mtp_sharded ? 2 * E : (int64_t) 0});
     bool ok = true;
     auto f = [&](int64_t n) { return (float*) core::device_take(bufs, (size_t) std::max<int64_t>(n, 4) * 4, ok); };
     tw.streams = f((int64_t) R * kStreams * E);
@@ -339,6 +341,9 @@ BatchScratch::~BatchScratch() {
         for (void* p : tp_sdsa[r].bufs) cudaFree(p);
         tp_sdsa[r].bufs.clear();
         tp_sdsa[r] = TpSdsaWork{};
+        for (void* p : tp_dr[r].bufs) cudaFree(p);
+        tp_dr[r].bufs.clear();
+        tp_dr[r] = TpDraftBufs{};
         tp_gseg[r] = nullptr;
         tp_logits[r] = nullptr;
         row_dwm[r] = nullptr;
@@ -378,10 +383,11 @@ BatchScratch::~BatchScratch() {
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
-                int tp_size, const int* tp_devs, bool tp_head_sharded, bool tp_sdsa_sharded) {
+                int tp_size, const int* tp_devs, bool tp_head_sharded, bool tp_sdsa_sharded, bool tp_mtp_sharded) {
     b.shared.set_slots(slots);
     b.tp_size = tp_size;
     b.tp_sdsa_sharded = tp_sdsa_sharded;
+    b.tp_mtp_sharded = tp_mtp_sharded;
     if (tp_devs)
         for (int r = 0; r < tp_size; ++r) b.tp_dev[r] = tp_devs[r];
     bool ok = true;
@@ -411,14 +417,24 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         }
         for (int r = 1; r < tp_size; ++r) {
             cudaSetDevice(b.tp_dev[r]);
-            bool rok = tp_work_alloc(b.tp_solo[r], g, tp_size, kRows, false, b.tp_solo[r].bufs, tp_sdsa_sharded);
+            bool rok = tp_work_alloc(b.tp_solo[r], g, tp_size, kRows, false, b.tp_solo[r].bufs, tp_sdsa_sharded, tp_mtp_sharded);
             if (rok && rows > 0) {
-                rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs, tp_sdsa_sharded);
+                rok = tp_work_alloc(b.tp_batch[r], g, tp_size, rows, false, b.tp_batch[r].bufs, tp_sdsa_sharded, tp_mtp_sharded);
                 rok = rok && cudaMalloc(&b.tp_gseg[r], (size_t) bk::kWindowSegsMax * sizeof(GdpSeg)) == cudaSuccess;
                 rok = rok && cudaHostAlloc((void**) &b.tp_gseg_h[r], (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg),
                                            cudaHostAllocPortable) == cudaSuccess;
             }
             if (rok && tp_head_sharded) rok = cudaMalloc(&b.tp_logits[r], lbytes) == cudaSuccess;
+            if (rok && tp_mtp_sharded) {
+                const int64_t S = std::max(kRows, rows);
+                const int64_t E = g.n_embd;
+                auto da = [&](size_t bytes) { return core::device_take(b.tp_dr[r].bufs, std::max<size_t>(bytes, 16), rok); };
+                b.tp_dr[r].io = (int32_t*) da((size_t) (2 * kMaxDrafts + 1) * (size_t) S * 4);
+                b.tp_dr[r].hin = (float*) da((size_t) S * (size_t) E * 4);
+                b.tp_dr[r].cat = (float*) da((size_t) S * (size_t) (2 * E) * 4);
+                b.tp_dr[r].x = (float*) da((size_t) S * (size_t) E * 4);
+                b.tp_dr[r].res = (float*) da((size_t) S * (size_t) E * 4);
+            }
             if (!rok) {
                 cudaGetLastError();
                 cudaSetDevice(prev);
@@ -432,7 +448,8 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
             const int64_t score_cap = std::max<int64_t>(8ll << 20, 32ll * local_ctx);
             const size_t tile = (size_t) TpAllReduce::kLseTileRows;
             const size_t tk = (size_t) g.top_k;
-            const size_t rk_bytes = (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap * sizeof(void*);
+            const int Ls_alloc = g.sdsa_layers() + (tp_mtp_sharded ? 1 : 0);
+            const size_t rk_bytes = (size_t) Ls_alloc * (size_t) kTpRowTableCap * sizeof(void*);
             for (int r = 0; r < tp_size; ++r) {
                 cudaSetDevice(b.tp_dev[r]);
                 TpSdsaWork& sw = b.tp_sdsa[r];
@@ -452,7 +469,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
                 sw.part_ml = (SdsaPart*) a(tile * (size_t) g.n_head * sizeof(SdsaPart));
                 if (rows > 0) {
                     sw.row_kv = (const uint8_t**) a(2 * rk_bytes);
-                    sw.row_ik = sw.row_kv + (size_t) g.sdsa_layers() * (size_t) kTpRowTableCap;
+                    sw.row_ik = sw.row_kv + (size_t) Ls_alloc * (size_t) kTpRowTableCap;
                     rok = rok && cudaHostAlloc((void**) &b.tp_row_kv_h[r], (size_t) kStage * 2 * rk_bytes,
                                                cudaHostAllocPortable) == cudaSuccess;
                 }
@@ -500,7 +517,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         err = "cannot pin the batch's picks";
         return false;
     }
-    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocPortable) != cudaSuccess) {
         b.dr.io_h = nullptr;
         err = "cannot pin the batched drafter's staging";
         return false;
@@ -756,7 +773,8 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, tp_size_, tp_dev_, tp_head_sharded_, tp_sdsa_sharded_);
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, tp_size_, tp_dev_, tp_head_sharded_, tp_sdsa_sharded_,
+                      tp_mtp_sharded_);
 }
 
 Session::~Session() {
@@ -802,7 +820,13 @@ bool Session::init(std::string& err) {
     if (m_.tp_sdsa_sharded()) {
         const int N = m_.tp_size();
         const int64_t lctx = m_.tp_local_ctx();
-        const std::vector<uint64_t> ss = sdsa_cell_sizes(g_, m_.kv_fmt());
+        const bool mtp_sh = mtp && m_.tp_mtp_sharded();
+        std::vector<uint64_t> ss = sdsa_cell_sizes(g_, m_.kv_fmt());
+        if (mtp_sh) {
+            const std::vector<uint64_t> ms = mtp_cell_sizes(g_, m_.kv_fmt());
+            ss.insert(ss.end(), ms.begin(), ms.end());
+        }
+        const size_t n_sdsa = (size_t) g_.sdsa_layers();
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
             std::vector<void*> rat;
@@ -813,13 +837,20 @@ bool Session::init(std::string& err) {
             }
             if (r == 0) cs_sdsa_ = rcs;
             tp_sdsa_cells_[r] = (uint8_t*) *std::min_element(rat.begin(), rat.end());
-            tp_caches_[r].assign((size_t) g_.sdsa_layers(), SdsaCache{});
-            for (size_t i = 0; i < tp_caches_[r].size(); ++i)
+            tp_caches_[r].assign(n_sdsa + (mtp_sh ? 1u : 0u), SdsaCache{});
+            for (size_t i = 0; i < n_sdsa; ++i)
                 tp_caches_[r][i] = SdsaCache{(uint8_t*) rat[2 * i], (uint8_t*) rat[2 * i + 1], m_.kv_fmt(), rcs};
+            if (mtp_sh)
+                tp_caches_[r][n_sdsa] = SdsaCache{(uint8_t*) rat[2 * n_sdsa], (uint8_t*) rat[2 * n_sdsa + 1],
+                                                  mtp_format(m_.kv_fmt()), rcs};
         }
         cudaSetDevice(m_.device());
-        caches_ = tp_caches_[0];
-        if (mtp) {
+        caches_.assign(tp_caches_[0].begin(), tp_caches_[0].begin() + (std::ptrdiff_t) n_sdsa);
+        if (mtp_sh) {
+            cs_mtp_ = 0;
+            mtp_cells_ = nullptr;
+            mtp_cache_ = tp_caches_[0][n_sdsa];
+        } else if (mtp) {
             std::vector<void*> mat;
             cs_mtp_ = pk_.add_cells(mtp_cell_sizes(g_, m_.kv_fmt()), m_.context(), mat, err);
             if (cs_mtp_ == 0) return false;
@@ -888,7 +919,7 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }

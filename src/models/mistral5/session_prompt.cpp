@@ -205,7 +205,14 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
                 if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
             }
-            if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
+            if (n > 1) {
+                const float* h_tp[TpAllReduce::kMaxRanks] = {};
+                if (m_.tp_mtp_sharded()) {
+                    h_tp[0] = w.hn;
+                    for (int r = 1; r < m_.tp_size(); ++r) h_tp[r] = prompt_->tp_work(r).hn;
+                }
+                if (!mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err, m_.tp_mtp_sharded() ? h_tp : nullptr)) return false;
+            }
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             mtp_next_ = p0 + n - 1;
         }
@@ -589,13 +596,31 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                         if (!sg.s->mtp_history(sg.s->w_, sg.pos - 1, 1, tk, sg.s->ds_.w.hn, err))
                             return {model::Status::Error, "mistral5: " + err};
                     }
-                    if (sg.rows > 1 && !sg.s->mtp_history(w0, sg.pos, sg.rows - 1, tk + 1, job_hn + (size_t) sg.row0 * E, err))
-                        return {model::Status::Error, "mistral5: " + err};
+                    if (sg.rows > 1) {
+                        const float* h_tp[TpAllReduce::kMaxRanks] = {};
+                        if (m_.tp_mtp_sharded()) {
+                            h_tp[0] = job_hn + (size_t) sg.row0 * E;
+                            for (int r = 1; r < N; ++r) h_tp[r] = job.ctx.prompt->tp_work(r).hn + (size_t) sg.row0 * E;
+                        }
+                        if (!sg.s->mtp_history(w0, sg.pos, sg.rows - 1, tk + 1, job_hn + (size_t) sg.row0 * E, err,
+                                               m_.tp_mtp_sharded() ? h_tp : nullptr))
+                            return {model::Status::Error, "mistral5: " + err};
+                    }
                     cudaMemcpyAsync(sg.s->h_last_, job_hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
                                     cudaMemcpyDeviceToDevice, stream_);
                     sg.s->mtp_next_ = sg.pos + sg.rows - 1;
                 }
             }
+        }
+        if (m_.tp_mtp_sharded()) {
+            for (int r = 1; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
+                    cudaSetDevice(m_.tp_dev(0));
+                    return {model::Status::Error, "mistral5: MTP history update failed on TP rank " + std::to_string(r)};
+                }
+            }
+            cudaSetDevice(m_.tp_dev(0));
         }
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: MTP history update failed after parallel prefill"};

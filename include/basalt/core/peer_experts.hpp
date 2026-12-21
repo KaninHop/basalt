@@ -170,6 +170,9 @@ public:
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
                        int64_t k, const int32_t* kind, std::string& err, float* out);
+    /// Preloads the peer's expert + scatter CUDA kernels for an explicit layout (for models that do not populate the
+    /// global `expert_layout()` singleton), preventing lazy module loading while TP streams are active.
+    bool preload_layout(const kernels::NativeExpertLayout& L, std::string& err);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 

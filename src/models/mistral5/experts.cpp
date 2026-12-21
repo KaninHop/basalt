@@ -394,6 +394,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
+    for (const auto& peer : tier.peers()) {
+        if (!peer->preload_layout(p.layout, err)) return nullptr;
+    }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
     p.learn_layers = g.n_moe;

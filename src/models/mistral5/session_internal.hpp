@@ -172,6 +172,12 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    struct TpDraftBufs {
+        int32_t* io = nullptr;
+        float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr;
+        std::vector<void*> bufs;
+    } tp_dr[TpAllReduce::kMaxRanks];
+    bool tp_mtp_sharded = false;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
     struct History {
@@ -234,9 +240,10 @@ struct PrefillLane {
 
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
-                int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false, bool tp_sdsa_sharded = false);
+                int tp_size = 1, const int* tp_devs = nullptr, bool tp_head_sharded = false, bool tp_sdsa_sharded = false,
+                bool tp_mtp_sharded = false);
 bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk, std::vector<void*>& bufs,
-                   bool tp_sdsa_sharded = false);
+                   bool tp_sdsa_sharded = false, bool tp_mtp_sharded = false);
 void tp_work_free(TpWork& tw);
 
 class Session final : public model::BatchSession {
@@ -287,7 +294,7 @@ public:
     size_t cells_bytes(int64_t positions) const override {
         return m_.tp_sdsa_sharded()
                    ? ((size_t) m_.tp_size() * (size_t) ((positions + m_.tp_size() - 1) / m_.tp_size()) * (size_t) cs_sdsa_ +
-                      (m_.mtp() ? (size_t) positions * (size_t) cs_mtp_ : 0u))
+                      ((m_.mtp() && !m_.tp_mtp_sharded()) ? (size_t) positions * (size_t) cs_mtp_ : 0u))
                    : (size_t) positions * (size_t) cs_;
     }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -350,7 +357,8 @@ private:
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
     void body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
-    void sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch);
+    void sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch,
+                     const SdsaWeights* const* sdsa_override = nullptr, const int32_t* const* pos_override = nullptr);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, or a ragged concurrent prefill batch's.
     bool prompt_rows(int rows) const { return ragged_prompt_ || (rows > kRows && segs_.empty()); }
     static model::Result stale() {
@@ -399,7 +407,8 @@ private:
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
-    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err,
+                     const float* const* h_tp = nullptr);
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, bool first_from_last, const float* tap_rows);
     bool history_flush(std::string& err);
@@ -407,6 +416,7 @@ private:
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
+    void draft_rows_tp(int rows, int n, int64_t keys, bool solo);
 
     Mistral5Model& m_;
     const Geometry& g_;

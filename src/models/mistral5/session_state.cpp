@@ -301,7 +301,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
             kv.push_back(std::move(k));
         }
         cudaSetDevice(m_.device());
-        if (m_.mtp()) {
+        if (m_.mtp() && !m_.tp_mtp_sharded()) {
             core::ConversationKv km;
             km.format = kCellFormat;
             km.page_size = 1;
@@ -335,15 +335,16 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (m_.tp_sdsa_sharded()) {
         const int N = m_.tp_size();
         const int64_t lpos = (positions + N - 1) / N;
-        const size_t want_n = (size_t) N + (m_.mtp() ? 1u : 0u);
+        const bool mtp_sep = m_.mtp() && !m_.tp_mtp_sharded();
+        const size_t want_n = (size_t) N + (mtp_sep ? 1u : 0u);
         if (kv.size() != want_n) return {model::Status::Error, "mistral5: parked Split-KV conversation count mismatch"};
         for (int r = 0; r < N; ++r) {
             if (kv[(size_t) r].format != kCellFormat || kv[(size_t) r].cells != lpos || kv[(size_t) r].head_dim != cs_sdsa_ ||
                 kv[(size_t) r].k.size() < (size_t) lpos * (size_t) cs_sdsa_)
                 return {model::Status::Error, "mistral5: parked Split-KV cells mismatch"};
         }
-        if (m_.mtp() && (kv[(size_t) N].format != kCellFormat || kv[(size_t) N].cells != positions ||
-                         kv[(size_t) N].head_dim != cs_mtp_ || kv[(size_t) N].k.size() < (size_t) positions * (size_t) cs_mtp_))
+        if (mtp_sep && (kv[(size_t) N].format != kCellFormat || kv[(size_t) N].cells != positions ||
+                        kv[(size_t) N].head_dim != cs_mtp_ || kv[(size_t) N].k.size() < (size_t) positions * (size_t) cs_mtp_))
             return {model::Status::Error, "mistral5: parked MTP cells mismatch"};
         if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
@@ -358,7 +359,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             }
         }
         cudaSetDevice(m_.device());
-        if (m_.mtp() &&
+        if (mtp_sep &&
             !kv[(size_t) N].k.visit(0, (size_t) positions * (size_t) cs_mtp_, [&](const uint8_t* p, size_t n, size_t at) {
                 return core::device_copy(mtp_cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
             }))

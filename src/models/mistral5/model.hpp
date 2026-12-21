@@ -162,6 +162,10 @@ public:
     int tp_dev(int r) const { return tp_dev_[r]; }
     bool tp_head_sharded() const { return tp_head_sharded_; }
     bool tp_sdsa_sharded() const { return tp_sdsa_sharded_; }
+    bool tp_mtp_sharded() const { return tp_mtp_sharded_; }
+    bool tp_dhead_sharded() const { return tp_dhead_sharded_; }
+    const MtpWeights& tp_mtp(int r) const { return r == 0 ? mtp_w_ : tp_mtp_w_[r]; }
+    const Mx8& tp_draft_head(int r) const { return dmap_ ? (r == 0 ? tp_dhead_[0] : tp_dhead_[r]) : tp_head(r); }
     bool dwm_loaded() const { return dwm_n_vecs_ > 0; }
     const DwmBlock& dwm_block(size_t bi) const { return dwm_blocks_[bi]; }
     const float* dwm_vec(int rank, int idx) const {
@@ -209,6 +213,10 @@ private:
     bool mx8_col_shard_n(const std::string& name, int64_t rows, int64_t full_K, Mx8* out_m, std::vector<ColShard>& shards, std::string& err);
     bool ports_on(int rank, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool gdp_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
+                  std::vector<ColShard>& shards, std::string& err);
+    bool sdsa_tp_w(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights* sw[TpAllReduce::kMaxRanks],
+                   std::vector<ColShard>& shards, std::string& err);
+    bool moe_tp_w(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights* mw[TpAllReduce::kMaxRanks],
                   std::vector<ColShard>& shards, std::string& err);
     bool sdsa_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
                    std::vector<ColShard>& shards, std::string& err);
@@ -261,6 +269,10 @@ private:
     int tp_dev_[TpAllReduce::kMaxRanks] = {0, -1, -1, -1};
     bool tp_head_sharded_ = false;
     bool tp_sdsa_sharded_ = false;
+    bool tp_mtp_sharded_ = false;
+    bool tp_dhead_sharded_ = false;
+    MtpWeights tp_mtp_w_[TpAllReduce::kMaxRanks];
+    Mx8 tp_dhead_[TpAllReduce::kMaxRanks];
     bool tp_peer_ep_no_stage_ = false;
     double kv_mult_ = 1.0;
     bool tp_keep_homes() const;

@@ -129,7 +129,29 @@ void Session::stage_row_kv(int slot, bool mtp) {
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(b.row_ik + first, hi + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
-    if (mtp) return;
+    if (mtp) {
+        if (m_.tp_mtp_sharded()) {
+            const int Ls = g_.sdsa_layers();
+            const int Ls_alloc = Ls + 1;
+            const size_t off = (size_t) Ls * kBatchCap;
+            const size_t bytes = (size_t) kBatchCap * sizeof(void*);
+            for (int tr = 0; tr < m_.tp_size(); ++tr) {
+                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls_alloc * kTpRowTableCap;
+                const uint8_t** thi = th + (size_t) Ls_alloc * kTpRowTableCap;
+                for (const Seg& sg : segs_)
+                    for (int row = sg.row0; row < sg.row0 + sg.rows; ++row) {
+                        th[off + row] = sg.s->tp_caches_[tr][(size_t) Ls].kv;
+                        thi[off + row] = sg.s->tp_caches_[tr][(size_t) Ls].idx;
+                    }
+                cudaSetDevice(m_.tp_dev(tr));
+                const cudaStream_t st = m_.tp_stream(tr);
+                cudaMemcpyAsync(b.tp_sdsa[tr].row_kv + off, th + off, bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(b.tp_sdsa[tr].row_ik + off, thi + off, bytes, cudaMemcpyHostToDevice, st);
+            }
+            cudaSetDevice(m_.device());
+        }
+        return;
+    }
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
@@ -152,9 +174,10 @@ void Session::stage_row_kv(int slot, bool mtp) {
         }
         if (m_.tp_sdsa_sharded()) {
             const int Ls = g_.sdsa_layers();
+            const int Ls_alloc = Ls + (m_.tp_mtp_sharded() ? 1 : 0);
             for (int tr = 0; tr < m_.tp_size(); ++tr) {
-                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls * kTpRowTableCap;
-                const uint8_t** thi = th + (size_t) Ls * kTpRowTableCap;
+                const uint8_t** th = b.tp_row_kv_h[tr] + (size_t) slot * 2 * (size_t) Ls_alloc * kTpRowTableCap;
+                const uint8_t** thi = th + (size_t) Ls_alloc * kTpRowTableCap;
                 for (const Seg& sg : segs_)
                     for (int row = sg.row0; row < sg.row0 + sg.rows; ++row)
                         for (int l = 0; l < Ls; ++l) {

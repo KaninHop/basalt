@@ -248,11 +248,12 @@ cudaError_t PromptPath::alloc_all() {
     if (m_.tp_size() > 1) {
         const int N = m_.tp_size();
         const int64_t tp_wide_h = std::max<int64_t>(g.n_ff / N, 4096 / N);
-        const int64_t tp_wide_in = std::max<int64_t>(g.n_embd, g.gdp.out_cols() / N);
+        const int64_t tp_wide_in = std::max<int64_t>({g.n_embd, g.gdp.out_cols() / N,
+                                                      m_.tp_mtp_sharded() ? 2 * (int64_t) g.n_embd : (int64_t) 0});
         for (int r = 1; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
             TpPrompt& tp = tp_[r];
-            bool rok = tp_work_alloc(tp.w, g, N, rows_, true, tp.bufs, m_.tp_sdsa_sharded());
+            bool rok = tp_work_alloc(tp.w, g, N, rows_, true, tp.bufs, m_.tp_sdsa_sharded(), m_.tp_mtp_sharded());
             auto ta = [&](size_t b) { return core::device_take(tp.bufs, b, rok); };
             tp.xq = ta(mx::act_bytes(R, tp_wide_in));
             tp.xq_h = ta(mx::act_bytes(R, tp_wide_h));

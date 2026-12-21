@@ -840,7 +840,8 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
     scan_fork_ = ctx.scan_fork;
 }
 
-void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch) {
+void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch,
+                          const SdsaWeights* const* sdsa_override, const int32_t* const* pos_override) {
     const int N = m_.tp_size();
     const int E = g_.n_embd;
     const int H = g_.idx_heads;
@@ -876,7 +877,7 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
         tw[r] = (r == 0) ? nullptr : (chunk ? &prompt->tp_work(r) : batch ? &bs.tp_batch[r] : &bs.tp_solo[r]);
         st[r] = ctx.st[r];
         vst[r] = st[r];
-        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        const SdsaWeights& sr = sdsa_override ? *sdsa_override[r] : m_.tp_blocks(r)[(size_t) bi].sdsa;
         ld_q = sr.qkv.rows;
         const int64_t kwr = sr.idx_kw.rows;
         const float* xa = (r == 0) ? w.xa : tw[r]->xa;
@@ -886,7 +887,8 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
         float* iq = (r == 0) ? w.iq : tw[r]->iq;
         upd_p[r] = (r == 0) ? w.upd : tw[r]->upd;
         upd_cp[r] = upd_p[r];
-        pos_p[r] = (r == 0) ? (w.io + w.R) : (tw[r]->io + tw[r]->R);
+        pos_p[r] = pos_override ? const_cast<int32_t*>(pos_override[r])
+                                : ((r == 0) ? (w.io + w.R) : (tw[r]->io + tw[r]->R));
         q_loc_p[r] = proj;
         iq_loc_p[r] = iq;
         q_full_p[r] = (r == 0) ? (chunk ? (w.conv + (size_t) rows * qd) : w.conv) : tw[r]->q_full;
@@ -922,7 +924,7 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
     // Split-KV store (only pos % N == r written to rank r) + idx_prepare on all ranks.
     for (int r = 0; r < N; ++r) {
         cudaSetDevice(m_.tp_dev(r));
-        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        const SdsaWeights& sr = sdsa_override ? *sdsa_override[r] : m_.tp_blocks(r)[(size_t) bi].sdsa;
         const int64_t kwr = sr.idx_kw.rows;
         float* proj = (r == 0) ? w.proj : tw[r]->proj;
         float* kw = (r == 0) ? w.kw : tw[r]->kw;
@@ -1081,7 +1083,7 @@ void Session::sdsa_tp_ctx(TpRunCtx& ctx, Work& w, int bi, int sdsa_state, int ro
     const size_t tp_p_out_g = use_prof ? g_tp_prof.mark_start() : 0;
     for (int r = 0; r < N; ++r) {
         cudaSetDevice(m_.tp_dev(r));
-        const SdsaWeights& sr = m_.tp_blocks(r)[(size_t) bi].sdsa;
+        const SdsaWeights& sr = sdsa_override ? *sdsa_override[r] : m_.tp_blocks(r)[(size_t) bi].sdsa;
         if (r == 0) {
             if (chunk) prompt->mx8(sr.out, w.att, rows, w.upd, st[0]);
             else bk::native_mxfp8_mmvq(sr.out.w, w.xq, w.upd, (int) sr.out.K, (int) sr.out.rows, rows, st[0]);
