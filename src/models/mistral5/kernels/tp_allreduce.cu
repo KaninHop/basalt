@@ -246,10 +246,13 @@ bool TpAllReduce::init(const int* devs, int n_ranks, std::string& err) {
         const size_t ag_row_f = (size_t) (4096 + 512) / (size_t) n_ranks;
         const size_t ag_bytes = (size_t) 2 * (size_t) n_ranks * (size_t) kAgSliceRows * ag_row_f * sizeof(uint16_t);
         const size_t lse_o_bytes = (size_t) 2 * (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * (size_t) kSdsaHeadDim * sizeof(float);
+        const size_t lse_send_o_bytes = (size_t) 2 * (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * (size_t) kSdsaHeadDim * sizeof(uint16_t);
         const size_t lse_ml_bytes = (size_t) 2 * (size_t) kLseTileRows * (size_t) kSdsaMaxHeads * sizeof(SdsaPart);
         if (cudaMalloc(&ag_buf_[r], ag_bytes) != cudaSuccess ||
             cudaMalloc(&lse_o_[r], lse_o_bytes) != cudaSuccess ||
-            cudaMalloc(&lse_ml_[r], lse_ml_bytes) != cudaSuccess) {
+            cudaMalloc(&lse_ml_[r], lse_ml_bytes) != cudaSuccess ||
+            cudaMalloc(&lse_send_o_[r], lse_send_o_bytes) != cudaSuccess ||
+            cudaMalloc(&lse_send_ml_[r], lse_ml_bytes) != cudaSuccess) {
             cudaGetLastError();
             cudaSetDevice(prev);
             destroy();
@@ -318,6 +321,8 @@ void TpAllReduce::destroy() {
             if (ag_buf_[r]) cudaFree(ag_buf_[r]);
             if (lse_o_[r]) cudaFree(lse_o_[r]);
             if (lse_ml_[r]) cudaFree(lse_ml_[r]);
+            if (lse_send_o_[r]) cudaFree(lse_send_o_[r]);
+            if (lse_send_ml_[r]) cudaFree(lse_send_ml_[r]);
             if (ev_lready_[r]) cudaEventDestroy((cudaEvent_t) ev_lready_[r]);
             if (ev_ldone_[r]) cudaEventDestroy((cudaEvent_t) ev_ldone_[r]);
             if (ev_gather_[r]) cudaEventDestroy((cudaEvent_t) ev_gather_[r]);
@@ -355,6 +360,8 @@ void TpAllReduce::destroy() {
         ag_buf_[r] = nullptr;
         lse_o_[r] = nullptr;
         lse_ml_[r] = nullptr;
+        lse_send_o_[r] = nullptr;
+        lse_send_ml_[r] = nullptr;
         ev_lready_[r] = nullptr;
         ev_ldone_[r] = nullptr;
         ev_gather_[r] = nullptr;
@@ -1069,6 +1076,50 @@ __global__ void __launch_bounds__(256) tp_lse_merge_kernel(
     (void) sender_ml_stride;
 }
 
+__global__ void tp_ag_pack_local_kernel(const float* __restrict__ q_loc, int64_t ld_q, const float* __restrict__ iq_loc,
+                                        uint16_t* __restrict__ dst_self, int rows, int64_t qh4, int64_t iqh4) {
+    const int64_t w4 = qh4 + iqh4;
+    const int64_t total4 = (int64_t) rows * w4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t row = idx / w4;
+    const int64_t col = idx - row * w4;
+    float4 v;
+    if (col < qh4) v = reinterpret_cast<const float4*>(q_loc + row * ld_q)[col];
+    else v = reinterpret_cast<const float4*>(iq_loc + row * (iqh4 << 2))[col - qh4];
+    reinterpret_cast<uint2*>(dst_self)[idx] = f4_to_bf16x4(v);
+}
+
+__global__ void tp_lse_pack_local_kernel(const float* __restrict__ part_o, const SdsaPart* __restrict__ part_ml,
+                                         uint16_t* __restrict__ send_o, SdsaPart* __restrict__ send_ml,
+                                         int my_rank, int n_ranks, int rows, int h_per,
+                                         int64_t o_peer_stride_u2, int64_t ml_peer_stride) {
+    const int64_t full_h = (int64_t) n_ranks * h_per;
+    const int64_t hd4 = kSdsaHeadDim >> 2;
+    const int64_t total4 = (int64_t) rows * full_h * hd4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int64_t d4 = idx % hd4;
+    const int64_t rh = idx / hd4;
+    const int64_t h = rh % full_h;
+    const int64_t row = rh / full_h;
+    const int dst_r = (int) (h / h_per);
+    if (dst_r == my_rank) return;
+    const int64_t hl = h - (int64_t) dst_r * h_per;
+    const int64_t dst_idx = (row * h_per + hl) * hd4 + d4;
+    reinterpret_cast<uint2*>(send_o)[(int64_t) dst_r * o_peer_stride_u2 + dst_idx] =
+        f4_to_bf16x4(reinterpret_cast<const float4*>(part_o)[idx]);
+    if (d4 == 0) send_ml[(int64_t) dst_r * ml_peer_stride + row * h_per + hl] = part_ml[rh];
+}
+
+bool tp_ce_sdsa_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("MISTRAL5_TP_CE_SDSA");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 }  // namespace
 
 void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, const float* const* iq_local,
@@ -1084,6 +1135,7 @@ void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, cons
     const size_t ag_row_f = (size_t) (4096 + 512) / (size_t) N;
     const size_t slot_stride = (size_t) N * (size_t) kAgSliceRows * ag_row_f;
     const size_t sender_stride = (size_t) kAgSliceRows * ag_row_f;
+    const bool use_ce = tp_ce_sdsa_enabled() && rows >= 128;
 
     for (int r0 = 0; r0 < rows; r0 += kAgSliceRows) {
         const int n = std::min(kAgSliceRows, rows - r0);
@@ -1094,6 +1146,7 @@ void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, cons
         const unsigned pblocks = (unsigned) ((push4 + 255) / 256);
         const int64_t unp4 = (int64_t) n * (int64_t) N * w4;
         const unsigned ublocks = (unsigned) ((unp4 + 255) / 256);
+        const size_t pull_bytes = (size_t) n * (size_t) (qh + iqh) * sizeof(uint16_t);
 
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(dev_[r]);
@@ -1102,13 +1155,19 @@ void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, cons
                 for (int p = 0; p < N; ++p)
                     if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_ag_done_[p][slot], 0);
             }
-            PeerPtrs dsts{};
-            int k = 0;
-            for (int p = 0; p < N; ++p)
-                if (p != r) dsts.p[k++] = ag_buf_[p] + slot_off + (size_t) r * sender_stride;
-            tp_ag_push_q_iq_kernel<<<pblocks, 256, 0, st>>>(
-                q_local[r] + (size_t) r0 * ld_q, ld_q, iq_local[r] + (size_t) r0 * iqh,
-                dsts, N - 1, n, qh4, iqh4);
+            if (use_ce) {
+                tp_ag_pack_local_kernel<<<pblocks, 256, 0, st>>>(
+                    q_local[r] + (size_t) r0 * ld_q, ld_q, iq_local[r] + (size_t) r0 * iqh,
+                    ag_buf_[r] + slot_off + (size_t) r * sender_stride, n, qh4, iqh4);
+            } else {
+                PeerPtrs dsts{};
+                int k = 0;
+                for (int p = 0; p < N; ++p)
+                    if (p != r) dsts.p[k++] = ag_buf_[p] + slot_off + (size_t) r * sender_stride;
+                tp_ag_push_q_iq_kernel<<<pblocks, 256, 0, st>>>(
+                    q_local[r] + (size_t) r0 * ld_q, ld_q, iq_local[r] + (size_t) r0 * iqh,
+                    dsts, N - 1, n, qh4, iqh4);
+            }
             cudaEventRecord((cudaEvent_t) ev_ag_ready_[r][slot], st);
         }
 
@@ -1120,6 +1179,11 @@ void TpAllReduce::allgather_q_iq(const float* const* q_local, int64_t ld_q, cons
                 if (s != r) {
                     cudaStreamWaitEvent(st, (cudaEvent_t) ev_ag_ready_[s][slot], 0);
                     srcs.p[s] = ag_buf_[r] + slot_off + (size_t) s * sender_stride;
+                    if (use_ce) {
+                        cudaMemcpyPeerAsync(srcs.p[s], dev_[r],
+                                            ag_buf_[s] + slot_off + (size_t) s * sender_stride, dev_[s],
+                                            pull_bytes, st);
+                    }
                 }
             }
             tp_ag_unpack_q_iq_kernel<<<ublocks, 256, 0, st>>>(
@@ -1155,6 +1219,12 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
         const char* e = std::getenv("MISTRAL5_TP_LSE_BF16");
         return !e || std::atoi(e) != 0;
     }();
+    const bool use_ce = tp_ce_sdsa_enabled() && lse_bf16 && rows >= 128;
+    const size_t o_send_peer_stride = o_sender_stride;
+    const size_t o_send_slot_stride = (size_t) N * o_send_peer_stride;
+    const size_t o_pull_bytes = (size_t) rows * (size_t) h_per * (size_t) kSdsaHeadDim * sizeof(uint16_t);
+    const size_t ml_pull_bytes = (size_t) rows * (size_t) h_per * sizeof(SdsaPart);
+
     for (int r = 0; r < N; ++r) {
         cudaSetDevice(dev_[r]);
         const cudaStream_t st = (cudaStream_t) streams[r];
@@ -1162,15 +1232,23 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
             for (int p = 0; p < N; ++p)
                 if (p != r) cudaStreamWaitEvent(st, (cudaEvent_t) ev_lse_done_[p][slot], 0);
         }
-        LseDstPtrs dsts{};
-        for (int p = 0; p < N; ++p) {
-            if (p != r) {
-                dsts.o[p] = lse_o_[p] + (size_t) slot * o_slot_stride + (size_t) r * o_sender_stride;
-                dsts.ml[p] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) r * ml_sender_stride;
+        if (use_ce) {
+            tp_lse_pack_local_kernel<<<pblocks, 256, 0, st>>>(
+                part_o[r], part_ml[r],
+                lse_send_o_[r] + (size_t) slot * o_send_slot_stride,
+                lse_send_ml_[r] + (size_t) slot * ml_slot_stride,
+                r, N, rows, h_per, (int64_t) (o_send_peer_stride >> 2), (int64_t) ml_sender_stride);
+        } else {
+            LseDstPtrs dsts{};
+            for (int p = 0; p < N; ++p) {
+                if (p != r) {
+                    dsts.o[p] = lse_o_[p] + (size_t) slot * o_slot_stride + (size_t) r * o_sender_stride;
+                    dsts.ml[p] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) r * ml_sender_stride;
+                }
             }
+            if (lse_bf16) tp_lse_push_kernel<true><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
+            else tp_lse_push_kernel<false><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
         }
-        if (lse_bf16) tp_lse_push_kernel<true><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
-        else tp_lse_push_kernel<false><<<pblocks, 256, 0, st>>>(part_o[r], part_ml[r], dsts, r, N, rows, h_per);
         cudaEventRecord((cudaEvent_t) ev_lse_ready_[r][slot], st);
     }
 
@@ -1184,6 +1262,14 @@ void TpAllReduce::lse_reduce_scatter(const float* const* part_o, const SdsaPart*
                 cudaStreamWaitEvent(st, (cudaEvent_t) ev_lse_ready_[s][slot], 0);
                 srcs.o[s] = lse_o_[p] + (size_t) slot * o_slot_stride + (size_t) s * o_sender_stride;
                 srcs.ml[s] = lse_ml_[p] + (size_t) slot * ml_slot_stride + (size_t) s * ml_sender_stride;
+                if (use_ce) {
+                    cudaMemcpyPeerAsync(srcs.o[s], dev_[p],
+                                        lse_send_o_[s] + (size_t) slot * o_send_slot_stride + (size_t) p * o_send_peer_stride,
+                                        dev_[s], o_pull_bytes, st);
+                    cudaMemcpyPeerAsync(srcs.ml[s], dev_[p],
+                                        lse_send_ml_[s] + (size_t) slot * ml_slot_stride + (size_t) p * ml_sender_stride,
+                                        dev_[s], ml_pull_bytes, st);
+                }
             }
         }
         auto* f32 = out_f32 ? out_f32[p] : nullptr;
@@ -1253,7 +1339,9 @@ void TpAllReduce::warm_kernels() {
         (void) cudaFuncGetAttributes(&fa, tp_gather_2d_pull_kernel);
         (void) cudaFuncGetAttributes(&fa, gather_table_rows_p2p_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_ag_push_q_iq_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_ag_pack_local_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_ag_unpack_q_iq_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_lse_pack_local_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_lse_push_kernel<false>);
         (void) cudaFuncGetAttributes(&fa, tp_lse_push_kernel<true>);
         (void) cudaFuncGetAttributes(&fa, tp_lse_merge_kernel<false, false, false>);

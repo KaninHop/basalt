@@ -48,6 +48,8 @@ public:
     /// After layer l's router and latent projection (before the card's own experts): the choices and `x` (the latent rows)
     /// to the second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    bool peer_send_compressed() const;
+    void peer_send_q8(int l, int rows, const void* exq, const int32_t* ids, cudaStream_t stream);
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows); and the window's choices into the log.
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);

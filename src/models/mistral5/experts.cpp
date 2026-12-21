@@ -431,6 +431,17 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
     if (p.direct_on && l < p.pd->layers()) mistral5::peer_send(p.pd->link(l), ids, x, rows, p.k, p.width, stream);
 }
 
+bool TierExperts::peer_send_compressed() const {
+    const Impl& p = *impl_;
+    return p.direct_on && p.pd && p.pd->compressed();
+}
+
+void TierExperts::peer_send_q8(int l, int rows, const void* exq, const int32_t* ids, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (p.direct_on && l < p.pd->layers())
+        mistral5::peer_send_q8(p.pd->link(l), ids, exq, rows, p.k, (p.width / 32) * 36, stream);
+}
+
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,

@@ -6,6 +6,7 @@
 
 #include "peer_flags.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -94,9 +95,17 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
                         : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
     __syncthreads();
     if (!taken) return;
-    const float* src = is_peer ? link.sides[peer - 1].rows : host_rows;
     float* o = out + (size_t) p * width;
-    for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
+    if (is_peer && link.bf16_rows) {
+        const uint16_t* bsrc = reinterpret_cast<const uint16_t*>(link.sides[peer - 1].rows) + (size_t) p * width;
+        for (int c = threadIdx.x; c < width; c += kRingThreads) {
+            const uint16_t bits = __ldcv(bsrc + c);
+            o[c] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+        }
+    } else {
+        const float* src = is_peer ? link.sides[peer - 1].rows : host_rows;
+        for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
+    }
 }
 
 }  // namespace

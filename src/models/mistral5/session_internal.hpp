@@ -387,9 +387,9 @@ private:
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool at_scan = false);
     void experts_beside(Work& w, int rows);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows);
+    bool moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    bool decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, bool pre_quantized = false);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,

@@ -612,8 +612,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
         }
     } else {
-        moe_route(w, mw, x, rows, ring);
-        decode_own(w, mw, rows);
+        const bool pre_q = moe_route(w, mw, x, rows, ring);
+        decode_own(w, mw, rows, pre_q);
     }
 }
 
@@ -634,31 +634,43 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
-void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+bool Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
-    decode_send(w, mw, rows, ring);
+    return decode_send(w, mw, rows, ring);
 }
 
-void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
+bool Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
-    if (ring) ex.peer_send(mw.layer, rows, w.lat, w.ids, stream_);   // the second card starts before the card's own experts
+    bool pre_q = false;
+    if (ring) {
+        if (ex.peer_send_compressed()) {
+            // IEEE division matches the host path and avoids 4 redundant peer quantize kernels + 1 on GPU 0.
+            bk::quantize_q8_1_rows(w.lat, rows, LT, w.exq, stream_);
+            ex.peer_send_q8(mw.layer, rows, w.exq, w.ids, stream_);
+            pre_q = true;
+        } else {
+            ex.peer_send(mw.layer, rows, w.lat, w.ids, stream_);   // the second card starts before the card's own experts
+        }
+    }
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, w.ids, stream_);
     }
+    return pre_q;
 }
 
-void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
+void Session::decode_own(Work& w, const MoeWeights& mw, int rows, bool pre_quantized) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    if (!pre_quantized)
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
@@ -742,13 +754,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // the doorbell's choice-log copy when experts are off the card, otherwise with the latent projection, a
                 // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
                 // still covers everything before it
-                moe_route(w, b.moe, w.xr, rows, true);
+                const bool pre_q = moe_route(w, b.moe, w.xr, rows, true);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows);
+                    decode_own(w, b.moe, rows, pre_q);
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -1338,13 +1350,13 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 const size_t p_mr = prof ? g_tp_prof.mark_start() : 0;
                 step_r(0, {b0.moe.read, b0.moe.norm, w.xr, nullptr}, {b0.attn.read, b0.attn_norm, w.xa, xq0}, 2);
                 if (fork) {
-                    moe_route(w, b0.moe, w.xr, rows, true);
+                    const bool pre_q = moe_route(w, b0.moe, w.xr, rows, true);
                     cudaEventRecord(ctx.fork_ev, st[0]);
                     cudaStreamWaitEvent(ctx.side, ctx.fork_ev, 0);
                     std::swap(stream_, side_);
                     {
                         const bk::PdlScope pdl(true, true);
-                        decode_own(w, b0.moe, rows);
+                        decode_own(w, b0.moe, rows, pre_q);
                     }
                     std::swap(stream_, side_);
                     cudaEventRecord(ctx.join_ev, ctx.side);
@@ -1400,13 +1412,13 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 const size_t p_mr = prof ? g_tp_prof.mark_start() : 0;
                 step_r(0, {b0.moe.read, b0.moe.norm, w.xr, nullptr}, {b0.attn.read, b0.attn_norm, w.xa, xq0}, 2);
                 if (fork) {
-                    moe_route(w, b0.moe, w.xr, rows, true);
+                    const bool pre_q = moe_route(w, b0.moe, w.xr, rows, true);
                     cudaEventRecord(ctx.fork_ev, st[0]);
                     cudaStreamWaitEvent(ctx.side, ctx.fork_ev, 0);
                     std::swap(stream_, side_);
                     {
                         const bk::PdlScope pdl(true, true);
-                        decode_own(w, b0.moe, rows);
+                        decode_own(w, b0.moe, rows, pre_q);
                     }
                     std::swap(stream_, side_);
                     cudaEventRecord(ctx.join_ev, ctx.side);
@@ -1448,13 +1460,13 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             if (b0.moe.layer >= 0) {
                 step_r(0, {b0.moe.read, b0.moe.norm, w.xr, nullptr}, {b0.attn.read, b0.attn_norm, w.xa, xq0}, 2);
                 if (fork) {
-                    moe_route(w, b0.moe, w.xr, rows, true);
+                    const bool pre_q = moe_route(w, b0.moe, w.xr, rows, true);
                     cudaEventRecord(ctx.fork_ev, st[0]);
                     cudaStreamWaitEvent(ctx.side, ctx.fork_ev, 0);
                     std::swap(stream_, side_);
                     {
                         const bk::PdlScope pdl(true, true);
-                        decode_own(w, b0.moe, rows);
+                        decode_own(w, b0.moe, rows, pre_q);
                     }
                     std::swap(stream_, side_);
                     cudaEventRecord(ctx.join_ev, ctx.side);

@@ -59,6 +59,8 @@ struct PeerDirect::Impl {
     static constexpr size_t kGraphFloor = 160ull << 20;        // a card's free bytes below which a graph's built only after one goes
     int n_moe = 0, E = 0, k = 0, LT = 0, main_dev = 0;
     int rcap = kPeerRows, pcap = kPeerRows * 16;   // the widest window the buffers take, and its pairs
+    bool comp = false;
+    size_t q8_row_bytes = 0;
     bk::NativeExpertLayout L;
     unsigned long long *done = nullptr, *sent = nullptr;
     unsigned* arrive = nullptr;
@@ -162,6 +164,7 @@ struct PeerDirect::Impl {
         x.arrive = arrive;
         x.has = has + (size_t) l * E;
         x.lost = lost;
+        x.bf16_rows = comp ? 1 : 0;
         int slot = 0;
         for (const size_t i : order(l)) {
             if (slot >= kPeerMaxSides) break;
@@ -169,7 +172,8 @@ struct PeerDirect::Impl {
             PeerSide& ps = x.sides[slot++];
             ps.go = s.go + (size_t) l * kPeerFlagStride;
             ps.ids = s.ids + (size_t) l * pcap;
-            ps.lat = s.lat + (size_t) l * rcap * LT;
+            ps.lat = comp ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s.lat) + (size_t) l * rcap * q8_row_bytes)
+                          : (s.lat + (size_t) l * rcap * LT);
             ps.done = done_of(i) + (size_t) l * kPeerFlagStride;
             ps.rows = rows_of(i);
         }
@@ -200,14 +204,19 @@ struct PeerDirect::Impl {
             for (int l : s.layers) {
                 const PeerChain c = chain_of(s, l, live);
                 peer_take(c, s.stream);
-                // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
-                // rounds a few values of the row the other way): the rows are then bit for bit the host path's
-                bk::quantize_q8_1_rows(s.lat + (size_t) l * rcap * LT, n, LT, s.exq, s.stream);
+                const uint8_t* exq_in = s.exq;
+                if (comp) {
+                    exq_in = reinterpret_cast<const uint8_t*>(s.lat) + (size_t) l * rcap * q8_row_bytes;
+                } else {
+                    // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
+                    // rounds a few values of the row the other way): the rows are then bit for bit the host path's
+                    bk::quantize_q8_1_rows(s.lat + (size_t) l * rcap * LT, n, LT, s.exq, s.stream);
+                }
                 bk::moe_plan(s.ids + (size_t) l * pcap, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
-                bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
+                bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, exq_in, s.scr, s.out,
                                           s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
-                peer_return(c, s.out, rows_of((size_t) (&s - sides.data())), s.dst, s.start, s.ng, pairs, LT, s.stream);
+                peer_return(c, s.out, rows_of((size_t) (&s - sides.data())), s.dst, s.start, s.ng, pairs, LT, s.stream, comp);
             }
         } catch (const std::exception& e) {
             bk::native_grouped_set_dependents(dep);
@@ -371,6 +380,9 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     Impl& p = *out->impl_;
     p.n_moe = g.n_moe, p.E = g.n_expert, p.k = g.n_used, p.LT = g.n_latent;
     p.rcap = std::max(kPeerRowsBase, std::min(rows_cap, kPeerRows)), p.pcap = p.rcap * 16;
+    p.q8_row_bytes = (size_t) (p.LT / 32) * 36;
+    const char* comp_env = std::getenv("MISTRAL5_PEER_DIRECT_COMP");
+    p.comp = !(comp_env && std::strcmp(comp_env, "0") == 0) && (p.LT % 32 == 0) && ((p.q8_row_bytes & 3) == 0);
     if (cudaGetDevice(&p.main_dev) != cudaSuccess) {
         (void) cudaGetLastError();
         why = "no current card";
@@ -515,8 +527,10 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         w.arrive = count;
         w.has = p.has;
         w.lost = p.lost;
+        w.bf16_rows = p.comp ? 1 : 0;
         peer_wait(w, nullptr);   // before the send: its count is still 0
-        peer_send(w, ids, lat, 1, p.k, p.LT, nullptr);
+        if (p.comp) peer_send_q8(w, ids, lat, 1, p.k, (int) p.q8_row_bytes, nullptr);
+        else peer_send(w, ids, lat, 1, p.k, p.LT, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             (void) cudaGetLastError();
             why = "the main card's exchange kernels failed";
@@ -524,8 +538,9 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         }
     }
     p.th = std::thread([&p] { p.run(); });
-    basalt::log::info("basalt mistral5", "peer exchange: %d layers' pairs on %zu of %zu second card%s go card to card (windows of 1..%d rows)",
-                      p.n_moe, p.sides.size(), peers.size(), peers.size() == 1 ? "" : "s", p.rcap);
+    basalt::log::info("basalt mistral5", "peer exchange: %d layers' pairs on %zu of %zu second card%s go card to card (windows of 1..%d rows%s)",
+                      p.n_moe, p.sides.size(), peers.size(), peers.size() == 1 ? "" : "s", p.rcap,
+                      p.comp ? ", Q8_1/BF16 compressed" : "");
     return out;
 }
 
@@ -631,6 +646,8 @@ void PeerDirect::end(cudaStream_t main) {
     for (const Impl::Side& s : p.sides)
         if (!s.layers.empty()) peer_wait(p.link(s.layers.back()), main);
 }
+
+bool PeerDirect::compressed() const { return impl_->comp; }
 
 int PeerDirect::lost() const { return *(const volatile int32_t*) impl_->lost_h; }
 

@@ -40,6 +40,8 @@ public:
     PeerLink link(int layer) const;
     /// After a window's launch: waits (on `main`) for each peer's last layer, so the next window finds the buffers free.
     void end(cudaStream_t main);
+    /// True when compressed Q8_1 outbound + BF16 inbound peer exchange is active.
+    bool compressed() const;
     /// A wait gave up: its number, else 0.
     int lost() const;
 

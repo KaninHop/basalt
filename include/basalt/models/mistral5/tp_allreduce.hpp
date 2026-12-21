@@ -32,7 +32,7 @@ public:
     /// Prefill slice size for ring AllReduce / tree Broadcast (16 MiB BF16 per rank, 1 single slice for 2048-row chunk).
     static constexpr size_t kLargeSliceFloats = 2048ull * 4096ull;
     /// Split-KV AllGather slice (rows per push) and max per-row width (qh + iqh <= 1152 BF16/rank for TP=4/2: use 2304 for TP=2).
-    static constexpr int kAgSliceRows = 512;
+    static constexpr int kAgSliceRows = 2048;
     static constexpr size_t kAgRowFloatsMax = 2048 + 256;   // supports both TP=2 (2304) and TP=4 (1152)
     /// Split-KV LSE Reduce-Scatter tile limit (rows per call).
     static constexpr int kLseTileRows = 256;
@@ -115,6 +115,9 @@ private:
     // Split-KV LSE Reduce-Scatter ping-pong staging on dev_[r]: [2 slots][kLseTileRows][kSdsaMaxHeads][kSdsaHeadDim] FP32.
     float* lse_o_[kMaxRanks] = {};
     SdsaPart* lse_ml_[kMaxRanks] = {};
+    // Local BF16/SdsaPart send staging on dev_[r] for CE-pull LSE Reduce-Scatter.
+    uint16_t* lse_send_o_[kMaxRanks] = {};
+    SdsaPart* lse_send_ml_[kMaxRanks] = {};
 
     // Hardware synchronization events (created on dev_[r], cudaEventDisableTiming).
     void* ev_sready_[kMaxRanks][2] = {};

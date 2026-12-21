@@ -112,6 +112,7 @@ struct PeerLink {
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
     const uint8_t* has = nullptr;               ///< this card's [n_expert]: 0 = not on peer, else 1-based index into `sides`
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    int bf16_rows = 0;                          ///< 1 when sides[].rows stores BF16 uint16_t rows instead of FP32
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {
@@ -125,6 +126,9 @@ struct PeerChain {
 };
 /// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
+/// Main card: stores ids [rows * k] and pre-quantized Q8_1 rows `exq` ([rows * q8_row_bytes]) into ALL active peers in one launch.
+void peer_send_q8(const PeerLink& link, const int32_t* ids, const void* exq, int rows, int k, int q8_row_bytes,
+                  void* stream);
 /// Main card: waits for the peer's flag of the layer's last send (the last layer's, once the window is done). With `warm`,
 /// more blocks pull `warm_bytes` from it into L2 while the flag is awaited (the next weights to read).
 void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
@@ -135,7 +139,7 @@ void peer_take(const PeerChain& c, void* stream);
 /// plan on this card (start[*n_groups] of them, entry i the pair dst[i]; `pairs` is the plan's rows * k): a warp an
 /// entry stores its row, the other rows of `rows` stay as they were, and the last block to finish raises the flag.
 void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
-                 const int32_t* n_groups, int pairs, int width, void* stream);
+                 const int32_t* n_groups, int pairs, int width, void* stream, bool bf16 = false);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
