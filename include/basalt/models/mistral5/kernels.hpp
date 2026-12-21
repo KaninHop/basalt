@@ -67,6 +67,10 @@ void dwm_project_rows(float* y, int rows, int width, const float* v1, const floa
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
+/// Packs [rows][LT] FP32 into [n_ranks][rows][LT / n_ranks] contiguous BF16 shards (LT % (4 * n_ranks) == 0).
+void pack_lat_shards_bf16(const float* src, uint16_t* dst, int rows, int LT, int n_ranks, void* stream);
+/// Copies peer shards r = 1..n_ranks-1 from [rows][LT] FP32 into [n_ranks - 1][rows][LT / n_ranks] FP32.
+void pack_lat_peer_shards_f32(const float* src, float* dst_peers, int rows, int LT, int n_ranks, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);

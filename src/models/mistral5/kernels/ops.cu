@@ -157,6 +157,38 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
     }
 }
 
+__global__ void pack_lat_shards_bf16_kernel(const float4* __restrict__ src, uint2* __restrict__ dst,
+                                            int rows, int LT4, int lth4, int n_ranks) {
+    const int64_t total4 = (int64_t) rows * LT4;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total4;
+         idx += (int64_t) gridDim.x * blockDim.x) {
+        const int col4 = (int) (idx % LT4);
+        const int row = (int) (idx / LT4);
+        const int r = col4 / lth4;
+        const int c = col4 - r * lth4;
+        const float4 v = src[idx];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&lo);
+        out.y = *reinterpret_cast<const uint32_t*>(&hi);
+        dst[((int64_t) r * rows + row) * lth4 + c] = out;
+    }
+}
+
+__global__ void pack_lat_peer_shards_f32_kernel(const float4* __restrict__ src, float4* __restrict__ dst_peers,
+                                                int rows, int LT4, int lth4, int n_peers) {
+    const int64_t total4 = (int64_t) rows * (int64_t) n_peers * lth4;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total4;
+         idx += (int64_t) gridDim.x * blockDim.x) {
+        const int c = (int) (idx % lth4);
+        const int64_t rr = idx / lth4;
+        const int row = (int) (rr % rows);
+        const int p = (int) (rr / rows);
+        dst_peers[idx] = src[(int64_t) row * LT4 + (p + 1) * lth4 + c];
+    }
+}
+
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
@@ -974,6 +1006,31 @@ void dwm_project_rows(float* y, int rows, int width, const float* v1, const floa
     check("dwm_project_rows");
 }
 
+void pack_lat_shards_bf16(const float* src, uint16_t* dst, int rows, int LT, int n_ranks, void* stream) {
+    if (rows <= 0 || n_ranks <= 0) return;
+    if (LT <= 0 || (LT % (4 * n_ranks)) != 0)
+        throw std::runtime_error("mistral5 pack_lat_shards_bf16: LT must be divisible by 4 * n_ranks");
+    const int LT4 = LT >> 2;
+    const int lth4 = LT4 / n_ranks;
+    const int64_t total4 = (int64_t) rows * LT4;
+    pack_lat_shards_bf16_kernel<<<elems_grid(total4), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src), reinterpret_cast<uint2*>(dst), rows, LT4, lth4, n_ranks);
+    check("pack_lat_shards_bf16");
+}
+
+void pack_lat_peer_shards_f32(const float* src, float* dst_peers, int rows, int LT, int n_ranks, void* stream) {
+    if (rows <= 0 || n_ranks <= 1) return;
+    if (LT <= 0 || (LT % (4 * n_ranks)) != 0)
+        throw std::runtime_error("mistral5 pack_lat_peer_shards_f32: LT must be divisible by 4 * n_ranks");
+    const int LT4 = LT >> 2;
+    const int lth4 = LT4 / n_ranks;
+    const int n_peers = n_ranks - 1;
+    const int64_t total4 = (int64_t) rows * (int64_t) n_peers * lth4;
+    pack_lat_peer_shards_f32_kernel<<<elems_grid(total4), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src), reinterpret_cast<float4*>(dst_peers), rows, LT4, lth4, n_peers);
+    check("pack_lat_peer_shards_f32");
+}
+
 void warm_ops_kernels() {
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, embed_streams_kernel);
@@ -982,6 +1039,8 @@ void warm_ops_kernels() {
     (void) cudaFuncGetAttributes(&fa, add_kernel);
     (void) cudaFuncGetAttributes(&fa, dwm_project_rows_kernel);
     (void) cudaFuncGetAttributes(&fa, bf16_lo_kernel);
+    (void) cudaFuncGetAttributes(&fa, pack_lat_shards_bf16_kernel);
+    (void) cudaFuncGetAttributes(&fa, pack_lat_peer_shards_f32_kernel);
     (void) cudaFuncGetAttributes(&fa, latent_combine_kernel);
     (void) cudaFuncGetAttributes(&fa, mtp_concat_kernel);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_kernel);

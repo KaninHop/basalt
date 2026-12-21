@@ -408,8 +408,30 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
         }
         cudaSetDevice(m_.device());
         cudaStreamWaitEvent(st[0], join_ev_, 0);
-        moe_finish(w, mt0.moe, rows, false, w.routed);
         const float* extra_p[TpAllReduce::kMaxRanks] = {w.routed, nullptr, nullptr, nullptr};
+        if (m_.tp_lat_up_sharded()) {
+            const int64_t lth = g_.n_latent / N;
+            moe_finish(w, mt0.moe, rows, false, w.routed, nullptr, /*skip_lat_up=*/true);
+            pack_lat_peer_shards_f32(w.latn, w.ffh, rows, g_.n_latent, N, st[0]);
+            for (int r = 1; r < N; ++r) {
+                cudaMemcpyPeerAsync(tw[r]->latn, m_.tp_dev(r),
+                                    w.ffh + (size_t) (r - 1) * (size_t) rows * (size_t) lth, m_.tp_dev(0),
+                                    (size_t) rows * (size_t) lth * sizeof(float), st[0]);
+            }
+            tp_ar->sync_rank0_to_peers(vst);
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                float* dst = (r == 0) ? w.routed : tw[r]->xf;
+                if (r == 0)
+                    bk::bf16_gemv_fp32_mmvf_multi(w.latn, g_.n_latent, mt0.moe.lat_up.w, dst, E, lth, E, rows, st[0]);
+                else
+                    bk::bf16_gemv_fp32_mmvf_multi(tw[r]->latn, lth, m_.tp_mtp(r).moe.lat_up.w, dst, E, lth, E, rows, st[r]);
+                extra_p[r] = dst;
+            }
+            cudaSetDevice(m_.device());
+        } else {
+            moe_finish(w, mt0.moe, rows, false, w.routed);
+        }
         tp_ar->allreduce(upd_cp, extra_p, upd_p, vst, (int64_t) rows * E);
 
         for (int r = 0; r < N; ++r) {

@@ -470,6 +470,32 @@ bool Mistral5Model::mx8_col_shard_n(const std::string& name, int64_t rows, int64
     return true;
 }
 
+bool Mistral5Model::bf16_col_shard_n(const std::string& name, int64_t rows, int64_t full_K, Bf16* out_m,
+                                     std::vector<ColShard>& shards, std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    const int N = tp_size_;
+    if (!t || t->type != kTypeBF16 || full_K % (16 * N) != 0 ||
+        t->bytes != (uint64_t) rows * (uint64_t) full_K * 2) {
+        err = name + " cannot be BF16 column-sharded for TP=" + std::to_string(N);
+        return false;
+    }
+    const int64_t part_K = full_K / N;
+    const uint64_t part_b = (uint64_t) rows * (uint64_t) part_K * 2;
+    ColShard cs{t->offset, rows, full_K, {}, true};
+    for (int r = 0; r < N; ++r) {
+        void* p = device_buf_on(r, part_b);
+        if (!p) {
+            err = "out of device memory column-sharding " + name;
+            return false;
+        }
+        cs.dst[r] = p;
+        out_m[r] = {static_cast<const uint16_t*>(p), rows, part_K};
+    }
+    weight_bytes_ += part_b;
+    shards.push_back(cs);
+    return true;
+}
+
 bool Mistral5Model::ports_on(int rank, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p,
                              std::string& err) {
     const std::string n = b + port;
@@ -673,9 +699,15 @@ bool Mistral5Model::moe_tp_w(const std::string& b, int layer, core::LoadPlan& re
         !(w0.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) ||
         !(w0.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) ||
         !bf16(b + "moe_router", g.n_expert, E, reads, file, w0.router, err) ||
-        !bf16(b + "moe_lat_down", LT, E, reads, file, w0.lat_down, err) ||
-        !bf16(b + "moe_lat_up", E, LT, reads, file, w0.lat_up, err))
+        !bf16(b + "moe_lat_down", LT, E, reads, file, w0.lat_down, err))
         return false;
+    if (tp_lat_up_sharded_) {
+        Bf16 lat_m[TpAllReduce::kMaxRanks];
+        if (!bf16_col_shard_n(b + "moe_lat_up", E, LT, lat_m, shards, err)) return false;
+        for (int r = 0; r < N; ++r) mw[r]->lat_up = lat_m[r];
+    } else {
+        if (!bf16(b + "moe_lat_up", E, LT, reads, file, w0.lat_up, err)) return false;
+    }
     const int64_t sf_h = sf / N;
     Mx8 dn_m[TpAllReduce::kMaxRanks];
     for (int r = 0; r < N; ++r) {
@@ -870,12 +902,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             const bool want_skv = !skv || std::atoi(skv) != 0;
             tp_sdsa_sharded_ = want_skv && (g.n_head % tp_req == 0) && (g.idx_heads % tp_req == 0) &&
                                (((int64_t) g.n_head * g.head_dim) % (128 * tp_req) == 0);
+            const char* tlu_env = std::getenv("MISTRAL5_TP_SHARD_LAT_UP");
+            tp_lat_up_sharded_ = (g.n_latent % (16 * tp_req) == 0) && !(tlu_env && std::strcmp(tlu_env, "0") == 0);
             std::string dev_list;
             for (int r = 0; r < tp_size_; ++r) dev_list += (r ? "," : "") + std::to_string(tp_dev_[r]);
             basalt::log::info("basalt mistral5",
-                              "TP=%d enabled across GPUs [%s] (32 GDP + 4 Dense MLP + 28 Shared Experts + Vocab-Parallel LM Head%s; "
+                              "TP=%d enabled across GPUs [%s] (32 GDP + 4 Dense MLP + 28 Shared Experts%s + Vocab-Parallel LM Head%s; "
                               "%s on rank 0)",
                               tp_size_, dev_list.c_str(),
+                              tp_lat_up_sharded_ ? " + Sharded lat_up" : "",
                               tp_sdsa_sharded_ ? " + 8 SDSA Split-KV" : "",
                               tp_sdsa_sharded_ ? "MTP" : "8 SDSA + MTP");
         }
@@ -967,8 +1002,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             int prev = 0;
             cudaGetDevice(&prev);
             for (const ColShard& cs : shards) {
-                const uint64_t full_row_b = mx8_bytes(1, cs.full_K);
-                const uint64_t part_row_b = mx8_bytes(1, cs.full_K / N);
+                const uint64_t full_row_b = cs.is_bf16 ? (uint64_t) cs.full_K * 2 : mx8_bytes(1, cs.full_K);
+                const uint64_t part_row_b = cs.is_bf16 ? (uint64_t) (cs.full_K / N) * 2 : mx8_bytes(1, cs.full_K / N);
                 const uint64_t total_b = (uint64_t) cs.rows * full_row_b;
                 if (buf.size() < total_b) buf.resize(total_b);
                 uint64_t got = 0;
@@ -976,7 +1011,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                     const int64_t n = platform::pread(fd, buf.data() + got, (size_t) (total_b - got), cs.off + got);
                     if (n <= 0) {
                         cudaSetDevice(prev);
-                        e = "mistral5 TP=" + std::to_string(N) + ": failed reading column-sharded MXFP8 tensor";
+                        e = "mistral5 TP=" + std::to_string(N) + ": failed reading column-sharded tensor";
                         return false;
                     }
                     got += (uint64_t) n;
@@ -1067,8 +1102,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 int prev = 0;
                 cudaGetDevice(&prev);
                 for (const ColShard& cs : shards) {
-                    const uint64_t full_row_b = mx8_bytes(1, cs.full_K);
-                    const uint64_t part_row_b = mx8_bytes(1, cs.full_K / N);
+                    const uint64_t full_row_b = cs.is_bf16 ? (uint64_t) cs.full_K * 2 : mx8_bytes(1, cs.full_K);
+                    const uint64_t part_row_b = cs.is_bf16 ? (uint64_t) (cs.full_K / N) * 2 : mx8_bytes(1, cs.full_K / N);
                     const uint64_t total_b = (uint64_t) cs.rows * full_row_b;
                     if (buf.size() < total_b) buf.resize(total_b);
                     uint64_t got = 0;

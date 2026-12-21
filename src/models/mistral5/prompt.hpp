@@ -140,6 +140,10 @@ public:
     void tp_mlp(int r, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     void tp_bf16(int r, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
                  cudaStream_t st);
+    uint16_t* xb_buf() { return xb_; }
+    uint16_t* tp_xb_buf(int r) { return tp_[r].xb; }
+    void bf16_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    void tp_bf16_xb(int r, const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,

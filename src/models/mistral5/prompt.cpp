@@ -699,6 +699,10 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
     gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
 }
 
+void PromptPath::bf16_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st) {
+    gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+}
+
 // y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                          cudaStream_t st, bool use_side) {
@@ -1371,6 +1375,12 @@ void PromptPath::tp_bf16(int r, const uint16_t* w, int64_t n_out, int64_t K, con
                          cudaStream_t st) {
     TpPrompt& tp = tp_[r];
     bk::f32_to_bf16_bulk(x, tp.xb, (int64_t) rows * K, st);
+    tp_bf16_xb(r, w, n_out, K, rows, y, ld_y, st);
+}
+
+void PromptPath::tp_bf16_xb(int r, const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y,
+                            cudaStream_t st) {
+    TpPrompt& tp = tp_[r];
     const cublasHandle_t h = (cublasHandle_t) tp.blas;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, tp.blas_ws, kTpBlasWorkspace);

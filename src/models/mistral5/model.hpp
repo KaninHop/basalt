@@ -164,6 +164,7 @@ public:
     bool tp_sdsa_sharded() const { return tp_sdsa_sharded_; }
     bool tp_mtp_sharded() const { return tp_mtp_sharded_; }
     bool tp_dhead_sharded() const { return tp_dhead_sharded_; }
+    bool tp_lat_up_sharded() const { return tp_lat_up_sharded_; }
     const MtpWeights& tp_mtp(int r) const { return r == 0 ? mtp_w_ : tp_mtp_w_[r]; }
     const Mx8& tp_draft_head(int r) const { return dmap_ ? (r == 0 ? tp_dhead_[0] : tp_dhead_[r]) : tp_head(r); }
     bool dwm_loaded() const { return dwm_n_vecs_ > 0; }
@@ -197,6 +198,7 @@ private:
         uint64_t off = 0;
         int64_t rows = 0, full_K = 0;
         void* dst[TpAllReduce::kMaxRanks] = {};
+        bool is_bf16 = false;
     };
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
@@ -211,6 +213,7 @@ private:
     bool mx8_row_slice_on(int rank, const std::string& name, int64_t full_rows, int64_t row_off, int64_t rows, int64_t K,
                           core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool mx8_col_shard_n(const std::string& name, int64_t rows, int64_t full_K, Mx8* out_m, std::vector<ColShard>& shards, std::string& err);
+    bool bf16_col_shard_n(const std::string& name, int64_t rows, int64_t full_K, Bf16* out_m, std::vector<ColShard>& shards, std::string& err);
     bool ports_on(int rank, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool gdp_tp_n(const std::string& b, core::LoadPlan& reads, int file, BlockWeights* bw[TpAllReduce::kMaxRanks],
                   std::vector<ColShard>& shards, std::string& err);
@@ -271,6 +274,7 @@ private:
     bool tp_sdsa_sharded_ = false;
     bool tp_mtp_sharded_ = false;
     bool tp_dhead_sharded_ = false;
+    bool tp_lat_up_sharded_ = false;
     MtpWeights tp_mtp_w_[TpAllReduce::kMaxRanks];
     Mx8 tp_dhead_[TpAllReduce::kMaxRanks];
     bool tp_peer_ep_no_stage_ = false;

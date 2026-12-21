@@ -618,7 +618,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm,
+                         bool skip_lat_up) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
@@ -627,7 +628,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     if (!(prompt_rows(rows) && prompt_->experts_ep_finish(rows, mw.lat_norm, g_.rms_eps, w.latn, stream_)))
         latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (!skip_lat_up) bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -1526,22 +1527,75 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         cudaSetDevice(m_.device());
         const size_t p_mf = prof ? g_tp_prof.mark_start() : 0;
         if (!wait_before_sh) cudaStreamWaitEvent(st[0], ctx.join_ev, 0);
-        if (chunk) {
-            if (!prompt->experts_ep_finish(rows, b0.moe.lat_norm, eps, w.latn, st[0]))
-                latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b0.moe.lat_norm, eps, w.latn, st[0]);
-            prompt->bf16(b0.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E, st[0]);
-        } else {
-            const BlockWeights* nb = bi + 1 < blocks0.size() ? &blocks0[bi + 1] : nullptr;
-            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-            moe_finish(w, b0.moe, rows, true, w.routed, warm);
-        }
-        if (m_.dwm_loaded()) {
-            const DwmBlock& dw = m_.dwm_block(bi);
-            apply_dwm_tp(0, w.routed, dw, dw.routed_alpha, false);
-        }
-        if (prof) g_tp_prof.mark_end(kTpMoeWaitFinish, p_mf);
-        const size_t p_moear = prof ? g_tp_prof.mark_start() : 0;
         const float* extra_p[TpAllReduce::kMaxRanks] = {w.routed, nullptr, nullptr, nullptr};
+        if (m_.tp_lat_up_sharded()) {
+            const int64_t lth = g_.n_latent / N;
+            if (chunk) {
+                if (!prompt->experts_ep_finish(rows, b0.moe.lat_norm, eps, w.latn, st[0]))
+                    latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b0.moe.lat_norm, eps, w.latn, st[0]);
+                pack_lat_shards_bf16(w.latn, prompt->xb_buf(), rows, g_.n_latent, N, st[0]);
+                for (int r = 1; r < N; ++r) {
+                    cudaMemcpyPeerAsync(prompt->tp_xb_buf(r), m_.tp_dev(r),
+                                        prompt->xb_buf() + (size_t) r * (size_t) rows * (size_t) lth, m_.tp_dev(0),
+                                        (size_t) rows * (size_t) lth * sizeof(uint16_t), st[0]);
+                }
+                tp_ar->sync_rank0_to_peers(vst);
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    float* dst = (r == 0) ? w.routed : tw[r]->xf;
+                    if (r == 0) prompt->bf16_xb(b0.moe.lat_up.w, E, lth, rows, dst, E, st[0]);
+                    else prompt->tp_bf16_xb(r, m_.tp_blocks(r)[bi].moe.lat_up.w, E, lth, rows, dst, E, st[r]);
+                    if (m_.dwm_loaded()) {
+                        const DwmBlock& dw = m_.dwm_block(bi);
+                        apply_dwm_tp(r, dst, dw, dw.routed_alpha, false);
+                    }
+                    extra_p[r] = dst;
+                }
+                cudaSetDevice(m_.device());
+            } else {
+                const BlockWeights* nb = bi + 1 < blocks0.size() ? &blocks0[bi + 1] : nullptr;
+                const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+                moe_finish(w, b0.moe, rows, true, w.routed, warm, /*skip_lat_up=*/true);
+                pack_lat_peer_shards_f32(w.latn, w.ffh, rows, g_.n_latent, N, st[0]);
+                for (int r = 1; r < N; ++r) {
+                    cudaMemcpyPeerAsync(tw[r]->latn, m_.tp_dev(r),
+                                        w.ffh + (size_t) (r - 1) * (size_t) rows * (size_t) lth, m_.tp_dev(0),
+                                        (size_t) rows * (size_t) lth * sizeof(float), st[0]);
+                }
+                tp_ar->sync_rank0_to_peers(vst);
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    float* dst = (r == 0) ? w.routed : tw[r]->xf;
+                    if (r == 0)
+                        bk::bf16_gemv_fp32_mmvf_multi(w.latn, g_.n_latent, b0.moe.lat_up.w, dst, E, lth, E, rows, st[0]);
+                    else
+                        bk::bf16_gemv_fp32_mmvf_multi(tw[r]->latn, lth, m_.tp_blocks(r)[bi].moe.lat_up.w, dst, E, lth, E, rows, st[r]);
+                    if (m_.dwm_loaded()) {
+                        const DwmBlock& dw = m_.dwm_block(bi);
+                        apply_dwm_tp(r, dst, dw, dw.routed_alpha, false);
+                    }
+                    extra_p[r] = dst;
+                }
+                cudaSetDevice(m_.device());
+            }
+            if (prof) g_tp_prof.mark_end(kTpMoeWaitFinish, p_mf);
+        } else {
+            if (chunk) {
+                if (!prompt->experts_ep_finish(rows, b0.moe.lat_norm, eps, w.latn, st[0]))
+                    latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b0.moe.lat_norm, eps, w.latn, st[0]);
+                prompt->bf16(b0.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E, st[0]);
+            } else {
+                const BlockWeights* nb = bi + 1 < blocks0.size() ? &blocks0[bi + 1] : nullptr;
+                const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+                moe_finish(w, b0.moe, rows, true, w.routed, warm);
+            }
+            if (m_.dwm_loaded()) {
+                const DwmBlock& dw = m_.dwm_block(bi);
+                apply_dwm_tp(0, w.routed, dw, dw.routed_alpha, false);
+            }
+            if (prof) g_tp_prof.mark_end(kTpMoeWaitFinish, p_mf);
+        }
+        const size_t p_moear = prof ? g_tp_prof.mark_start() : 0;
         if (prof) tp_ar->set_prof(&g_tp_prof.ar_moe);
         tp_ar->allreduce(upd_cp, extra_p, upd_p, vst, (int64_t) rows * E);
         if (prof) {

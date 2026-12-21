@@ -111,6 +111,7 @@ struct TpWork {
     float *conv = nullptr, *ab = nullptr;  // [R][tp_gdp.conv_cols()], [R][tp_gdp.heads*(1+n+rec_n)]
     float *go = nullptr, *gn = nullptr;    // [R][tp_gdp.out_cols()]
     float *ffh = nullptr;                  // [R][max(n_ff/N, sf/N)]
+    float *latn = nullptr;                 // [R][n_latent/N] (decode sharded lat_up input)
     // Phase 2 Split-KV SDSA scratch (allocated when tp_sdsa_sharded_).
     float *q_full = nullptr;               // [R][n_head * head_dim] (aliases conv when wide enough)
     float *kw = nullptr;                   // [R][kw_rows]
@@ -394,7 +395,8 @@ private:
     // `at_scan`: they start where the block's recurrence does (experts_beside), not before its mixer
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool at_scan = false);
     void experts_beside(Work& w, int rows);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr,
+                    bool skip_lat_up = false);
     bool moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     bool decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, bool pre_quantized = false);

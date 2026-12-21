@@ -305,6 +305,7 @@ bool tp_work_alloc(TpWork& tw, const Geometry& g, int tp_size, int R, bool chunk
     tw.go = f((int64_t) R * oc);
     tw.gn = f((int64_t) R * oc);
     tw.ffh = chunk ? nullptr : f((int64_t) R * wide_ff);
+    tw.latn = chunk ? nullptr : f((int64_t) R * (g.n_latent / tp_size));
     if (tp_sdsa_sharded) {
         tw.q_full = tw.conv;
         tw.kw = f((int64_t) R * kwr);
