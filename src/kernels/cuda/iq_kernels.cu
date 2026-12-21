@@ -732,5 +732,124 @@ void gated_mlp_clamped(const NativeExpertLayout& L, float swiglu_limit, const vo
     grouped_impl<Act::Clamp>(L, ptr, start, ng, dst, tok, 1, n_tok, x_q8_1, scratch, out, stream, 0, swiglu_limit);
 }
 
+namespace {
+
+__global__ void mxfp4_permute_down_colmajor_kernel(uint8_t* const* __restrict__ ptrs, uint8_t* __restrict__ tmp,
+                                                   int n_embd, int n_groups, int n_chunks) {
+    const int cg = (int) blockIdx.x;
+    const int b = (int) blockIdx.y;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t total = (size_t) n_groups * group_bytes;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t row_bytes = (size_t) n_groups * 17u;
+    const uint8_t* src = ptrs[b];
+    uint8_t* g_dst = tmp + (size_t) b * total + (size_t) cg * group_bytes;
+    uint8_t* cols = g_dst + (size_t) n_embd;
+    const int tid = (int) threadIdx.x;
+    for (int r = tid; r < n_embd; r += (int) blockDim.x)
+        g_dst[r] = src[(size_t) r * row_bytes + (size_t) cg * 17u];
+    const int total_items = n_chunks * 32 * 16;
+    for (int idx = tid; idx < total_items; idx += (int) blockDim.x) {
+        const int m = idx & 15;
+        const int tk = idx >> 4;
+        const int k = tk & 31;
+        const int ch = tk >> 5;
+        const int r_lo = ch * 64 + k;
+        const int r_hi = r_lo + 32;
+        const size_t ch_off = (size_t) ch * 32u;
+        const uint8_t vlo = src[(size_t) r_lo * row_bytes + (size_t) cg * 17u + 1u + (size_t) m];
+        const uint8_t vhi = src[(size_t) r_hi * row_bytes + (size_t) cg * 17u + 1u + (size_t) m];
+        cols[(size_t) m * col_stride + ch_off + (size_t) k] = (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+        cols[(size_t) (m + 16) * col_stride + ch_off + (size_t) k] = (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
+    }
+}
+
+__global__ void mxfp4_copy_back_down_kernel(uint8_t* const* __restrict__ ptrs, const uint8_t* __restrict__ tmp,
+                                            size_t n_vec16) {
+    const int b = (int) blockIdx.y;
+    const uint4* src = reinterpret_cast<const uint4*>(tmp + (size_t) b * n_vec16 * 16u);
+    uint4* dst = reinterpret_cast<uint4*>(ptrs[b]);
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_vec16; i += stride)
+        dst[i] = src[i];
+}
+
+}  // namespace
+
+bool mxfp4_permute_down_colmajor_gpu(uint8_t* const* h_down_ptrs, int count, int n_embd, int n_ff, std::string& err) {
+    if (count <= 0) return true;
+    if (!h_down_ptrs || n_embd <= 0 || n_ff <= 0 || (n_embd % 64) != 0 || (n_ff % 32) != 0) {
+        err = "mxfp4_permute_down_colmajor_gpu: invalid arguments";
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!h_down_ptrs[i] || (reinterpret_cast<uintptr_t>(h_down_ptrs[i]) & 15u) != 0) {
+            err = "mxfp4_permute_down_colmajor_gpu: null or unaligned pointer";
+            return false;
+        }
+    }
+    const int n_groups = n_ff / 32;
+    const int n_chunks = n_embd / 64;
+    const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
+    if ((total & 15u) != 0) {
+        err = "mxfp4_permute_down_colmajor_gpu: blob size not 16-byte aligned";
+        return false;
+    }
+    int batch_cap = std::min(count, 16);
+    uint8_t* d_tmp = nullptr;
+    while (batch_cap >= 1) {
+        if (cudaMalloc(&d_tmp, (size_t) batch_cap * total) == cudaSuccess) break;
+        (void) cudaGetLastError();
+        if (batch_cap == 1) {
+            err = "mxfp4_permute_down_colmajor_gpu: out of device memory for temp buffer";
+            return false;
+        }
+        batch_cap = std::max(1, batch_cap / 2);
+    }
+    uint8_t** d_ptrs = nullptr;
+    if (cudaMalloc(&d_ptrs, (size_t) batch_cap * sizeof(uint8_t*)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(d_tmp);
+        err = "mxfp4_permute_down_colmajor_gpu: out of device memory for pointer table";
+        return false;
+    }
+    const size_t n_vec16 = total / 16u;
+    const unsigned copy_blocks = (unsigned) std::min<size_t>((n_vec16 + 255u) / 256u, 512u);
+    cudaError_t ce = cudaSuccess;
+    for (int off = 0; off < count; off += batch_cap) {
+        const int n = std::min(batch_cap, count - off);
+        ce = cudaMemcpy(d_ptrs, h_down_ptrs + off, (size_t) n * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) break;
+        mxfp4_permute_down_colmajor_kernel<<<dim3((unsigned) n_groups, (unsigned) n), 256>>>(
+            d_ptrs, d_tmp, n_embd, n_groups, n_chunks);
+        mxfp4_copy_back_down_kernel<<<dim3(copy_blocks, (unsigned) n), 256>>>(d_ptrs, d_tmp, n_vec16);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) break;
+    }
+    if (ce == cudaSuccess) ce = cudaDeviceSynchronize();
+    cudaFree(d_ptrs);
+    cudaFree(d_tmp);
+    if (ce != cudaSuccess) {
+        err = std::string("mxfp4_permute_down_colmajor_gpu: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+void warm_mxfp4_sparse_down_kernels() {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, native_gu_relu2_halfwarp_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, native_gu_relu2_halfwarp_kernel<true>);
+    (void) cudaFuncGetAttributes(&fa, relu2_q8_1_entries_kernel<false, false>);
+    (void) cudaFuncGetAttributes(&fa, relu2_q8_1_entries_kernel<false, true>);
+    (void) cudaFuncGetAttributes(&fa, relu2_q8_1_entries_kernel<true, false>);
+    (void) cudaFuncGetAttributes(&fa, relu2_q8_1_entries_kernel<true, true>);
+    (void) cudaFuncGetAttributes(&fa, native_down_colmajor_sparse_kernel<false, 1>);
+    (void) cudaFuncGetAttributes(&fa, native_down_colmajor_sparse_kernel<false, 2>);
+    (void) cudaFuncGetAttributes(&fa, native_down_colmajor_sparse_kernel<true, 1>);
+    (void) cudaFuncGetAttributes(&fa, native_down_colmajor_sparse_kernel<true, 2>);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::kernels
 #endif  // IQ_DEV_ONLY

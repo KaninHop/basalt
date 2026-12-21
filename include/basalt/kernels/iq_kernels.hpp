@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace basalt::kernels {
 
@@ -167,5 +168,11 @@ bool iq_mmvq_mma();
 bool iq_mmvq_mma_available();
 /// Tensor-core launches so far in this process (tests: proof that the path ran).
 long iq_mmvq_mma_launches();
+
+/// Permutes `count` MXFP4 W_down matrices (each n_embd x n_ff, raw ggml type 39, 16-byte aligned) in place on the
+/// current CUDA device into the column-major layout expected by native_down_colmajor_sparse_kernel and Product::colmajor_w4.
+bool mxfp4_permute_down_colmajor_gpu(uint8_t* const* h_down_ptrs, int count, int n_embd, int n_ff, std::string& err);
+/// Preloads the gateless MXFP4 fused-relu2 and column-major sparse W_down kernels on the current CUDA device.
+void warm_mxfp4_sparse_down_kernels();
 
 }  // namespace basalt::kernels

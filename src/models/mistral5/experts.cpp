@@ -135,7 +135,9 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            kernels::NativeExpertLayout lc = layout;
+            lc.colmajor_down = tier->peer_sparse_down(c);
+            if (!ps[c]->launch_layout(layer, lc, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -407,8 +409,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    for (const auto& peer : tier.peers()) {
-        if (!peer->preload_layout(p.layout, err)) return nullptr;
+    for (size_t c = 0; c < tier.peers().size(); ++c) {
+        kernels::NativeExpertLayout lc = p.layout;
+        lc.colmajor_down = tier.peer_sparse_down(c);
+        if (!tier.peers()[c]->preload_layout(lc, err)) return nullptr;
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;

@@ -1428,7 +1428,7 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
                 filter_owner_ids(p.ids, p.mask + (size_t) l * NE, (uint8_t) (c + 1), p.ids_filt, pairs, p.st);
                 expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                 reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, n,
-                                p.ids_filt, n, (int64_t) pairs, p.out, p.st, colmajor_dn);
+                                p.ids_filt, n, (int64_t) pairs, p.out, p.st, m_.tier() && m_.tier()->peer_sparse_down(c));
                 if (ep_bf16_pull) {
                     weighted_sum_masked_bf16(p.out, p.rw, p.ids_filt, n, k, LT, reinterpret_cast<uint16_t*>(p.part), p.st);
                 } else {

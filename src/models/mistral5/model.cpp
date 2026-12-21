@@ -1473,10 +1473,14 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.peer_no_stage = tp_peer_ep_no_stage_;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+#ifdef BASALT_PEER_AMPERE
+    s.sparse_down = true;
+#else
     bool any_non_sm120 = false;
     for (const auto& card : req.gpus.cards)
         if (card.info.cc_major < 12) any_non_sm120 = true;
     s.sparse_down = !any_non_sm120;
+#endif
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -1650,6 +1654,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             basalt::kernels::warm_native_quantize_q8_1_kernels();
             basalt::kernels::warm_bf16_gemv_kernels();
             basalt::kernels::warm_row_norm_kernels();
+            basalt::kernels::warm_mxfp4_sparse_down_kernels();
             cudaDeviceSynchronize();
         }
         cudaSetDevice(device_);

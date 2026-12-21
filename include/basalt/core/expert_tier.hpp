@@ -243,6 +243,10 @@ public:
     bool attach(std::string& err);
     /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
     bool sparse_down() const { return sparse_down_; }
+    /// True when peer card `card`'s MXFP4 down matrices are stored in the column-major sparse layout.
+    bool peer_sparse_down(size_t card) const {
+        return card < peer_sparse_down_.size() ? peer_sparse_down_[card] != 0 : sparse_down_;
+    }
 
     /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
     /// borrows slots inside that total and gives the same number back.
@@ -742,6 +746,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
+    std::vector<uint8_t> peer_sparse_down_;
     void init_sparse_down();
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);

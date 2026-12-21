@@ -32,6 +32,7 @@ struct PeerDirect::Impl {
     // of its chain per window shape
     struct Side {
         int dev = -1;
+        bool colmajor_down = false;
         cudaStream_t stream = nullptr;
         unsigned long long *go = nullptr, *last = nullptr, *tab = nullptr, *ptr = nullptr;
         int32_t *ids = nullptr, *start = nullptr, *ng = nullptr, *dst = nullptr, *tok = nullptr;
@@ -215,7 +216,9 @@ struct PeerDirect::Impl {
                 }
                 bk::moe_plan(s.ids + (size_t) l * pcap, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
-                bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, exq_in, s.scr, s.out,
+                bk::NativeExpertLayout Ls = L;
+                Ls.colmajor_down = s.colmajor_down;
+                bk::native_expert_grouped(Ls, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, exq_in, s.scr, s.out,
                                           s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
                 peer_return(c, s.out, rows_of((size_t) (&s - sides.data())), s.dst, s.start, s.ng, pairs, LT, s.stream, comp);
             }
@@ -419,6 +422,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         }
         Impl::Side s;
         s.dev = dev;
+        s.colmajor_down = tier.peer_sparse_down(c);
         p.card_to_side[c] = (int) p.sides.size();
         p.sides.push_back(std::move(s));
     }
@@ -465,7 +469,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     const size_t q8 = (size_t) p.rcap * (size_t) (p.LT / 32) * 36;
     p.L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(p.L, g.clamp);
-    p.L.colmajor_down = tier.sparse_down();
+    p.L.colmajor_down = false;
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
               cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess;
