@@ -80,7 +80,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
                     mx8(w, mt.eh, proj, n, xf);
                     bk::rms_norm_rows(xf, mt.attn_norm, n, E, g_.rms_eps, xa, st);
                     mx8(w, mt.sdsa.qkv, xa, n, proj);
-                    bf16(mt.sdsa.idx_kw.w, kwr, E, xa, n, kw, kwr);
+                    bf16(w, mt.sdsa.idx_kw.w, kwr, E, xa, n, kw, kwr);
                 } else if (chunk) {
                     prompt_->tp_mx8(r, mt.eh, proj, n, xf, st);
                     bk::rms_norm_rows(xf, mt.attn_norm, n, E, g_.rms_eps, xa, st);
@@ -197,7 +197,7 @@ bool Session::history_flush(std::string& err) {
                     mx8(w, mr.eh, cat, rows, xf);
                     bk::rms_norm_rows(xf, mr.attn_norm, rows, E, g_.rms_eps, xa, st);
                     mx8(w, mr.sdsa.qkv, xa, rows, proj);
-                    bf16(mr.sdsa.idx_kw.w, kwr, E, xa, rows, kw, kwr);
+                    bf16(w, mr.sdsa.idx_kw.w, kwr, E, xa, rows, kw, kwr);
                 } else {
                     bk::native_quantize_q8_1(cat, tw->xq, (int) mr.eh.K, rows, st);
                     bk::native_mxfp8_mmvq(mr.eh.w, tw->xq, xf, (int) mr.eh.K, (int) mr.eh.rows, rows, st);
@@ -259,7 +259,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         std::swap(stream_, side_);
         {
             const bk::PdlScope pdl(true, true);
-            decode_own(w, mt.moe, rows);
+            decode_own(w, mt.moe, rows, false, false);
         }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
@@ -267,7 +267,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows, false);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, mt.moe, rows, false, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
@@ -370,7 +370,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
         std::swap(stream_, side_);
         {
             const bk::PdlScope pdl(true, true);
-            decode_own(w, mt0.moe, rows, pre_q);
+            decode_own(w, mt0.moe, rows, pre_q, false);
         }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
@@ -397,7 +397,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
             add(x_r, upd_r, res_r, (int64_t) rows * E, st[r]);
             bk::rms_norm_rows(res_r, mr.ffn_norm, rows, E, eps, xf_r, st[r]);
             if (r == 0) {
-                shared_expert(w, mr.moe, xf_r, rows, upd_r, false);
+                window_mlp(w, mr.moe.sh_up, mr.moe.sh_down, rows, false);
             } else {
                 TpWork& t = *tw[r];
                 bk::native_quantize_q8_1(xf_r, t.xq, E, rows, st[r]);
@@ -567,7 +567,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     core::window_sync::host_sync(b.stage_ev[slot]);
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return fail(err);
+    if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
         if (m_.tp_mtp_sharded()) {
@@ -629,14 +629,11 @@ void Session::draft_chain(int n, int64_t keys) {
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
-        add(ds_.x, w.upd, ds_.res, E, stream_);
-        bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, 1, w.upd);
+        bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
+        window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, mt.moe, 1, false, w.routed);
-        add(w.routed, w.upd, w.upd, E, stream_);
-        add(w.upd, ds_.res, w.upd, E, stream_);
-        bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
+        bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
@@ -669,7 +666,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {

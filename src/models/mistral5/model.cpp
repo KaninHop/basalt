@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -20,6 +21,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
@@ -67,6 +69,42 @@ constexpr int kTypeMxfp8 = 46;
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 }  // namespace
+
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
+    Sizing z;
+    z.slots = std::max(1, req.sessions);
+    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // Admission and the pool still count the whole context. A single card's automatic copies can use
+    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
+    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    z.pool = z.cells + (uint64_t) z.slots * state;
+    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    return z;
+}
+
+uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
+    uint64_t slot = 0;
+    for (const ExpertLayer& el : layers) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
+    return slot;
+}
+
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
+    core::ExpertTier::Reserve res;
+    res.copies = sizing.need - sizing.lendable;
+    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+    res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
+    res.per_off = 2 * slot;
+    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
+    // backed, so a copies-only tier needs just the module allowance above its free floor.
+    res.beside_homes = res.homes - kModuleRoom;
+    res.modules = kModuleRoom;
+    return res;
+}
 
 Mistral5Model::Mistral5Model() = default;
 
@@ -251,16 +289,33 @@ bool Mistral5Model::load_dwm_bank(std::string& err) {
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
 // leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
 // from the head at attach.
-bool Mistral5Model::draft_vocab(std::string& err) {
-    std::string path = draft_vocab_file();
+std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, std::string& note) {
+    path = draft_vocab_file();
+    ids.clear();
+    note.clear();
     const bool given = !path.empty();
-    if (path == "none") return true;
+    if (path == "none") return "";
     if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
+    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) return "--draft-vocab " + path + ": " + e;
+    ids.resize(ids.size() / 16 * 16);
+    return "";
+}
+
+uint64_t draft_head_bytes(const Geometry& g, size_t ids) {
+    const int64_t rows = ids ? (int64_t) ids + kDraftCtxRows : (int64_t) g.n_vocab;
+    uint64_t sum = core::cuda_malloc_bytes(basalt::kernels::mx_screen_bytes((int) g.n_embd, rows));
+    if (ids)
+        sum += core::cuda_malloc_bytes(mx8_bytes(rows, g.n_embd)) + core::cuda_malloc_bytes((uint64_t) rows * 4) +
+               core::cuda_malloc_bytes((uint64_t) kDraftCtxRows * 4);
+    return sum;
+}
+
+bool Mistral5Model::draft_vocab(std::string& err) {
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
-    std::string note;
-    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) {
-        err = "--draft-vocab " + path + ": " + e;
+    std::string path, note;
+    if (const std::string e = read_draft_ids(V, ids, path, note); !e.empty()) {
+        err = e;
         return false;
     }
     if (ids.empty()) {
@@ -268,7 +323,6 @@ bool Mistral5Model::draft_vocab(std::string& err) {
                           note.empty() ? "" : (note + ")").c_str());
         return true;
     }
-    ids.resize(ids.size() / 16 * 16);
     // spare rows after the list's: a request's tokens the list lacks (draft_ctx). Until given a token they repeat the
     // list's last row and token, which ties lose to the row itself.
     dbase_ = (int64_t) ids.size();
@@ -1201,12 +1255,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
-    slots_ = std::max(1, req.sessions);
-    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
+    slots_ = sz.slots;
+    batch_rows_ = sz.batch_rows;
+    verify_rows_ = sz.verify_rows;
     const uint64_t local_ctx = tp_sdsa_sharded_ ? (uint64_t) ((want + tp_size_ - 1) / tp_size_) : (uint64_t) want;
     kv_mult_ = 1.0;
     if (tp_sdsa_sharded_ && slots_ > 1) {
@@ -1217,33 +1273,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
         kv_mult_ = std::clamp(kv_mult_, 1.0, (double) slots_);
     }
-    const uint64_t tp_cell_b = sdsa_cell_bytes(g, kv_) + (tp_mtp_sharded_ ? mtp_cell_bytes(g, kv_) : 0);
-    const uint64_t base_r0_cells = tp_sdsa_sharded_
-                                       ? (tp_cell_b * local_ctx + ((mtp_ && !tp_mtp_sharded_) ? mtp_cell_bytes(g, kv_) * (uint64_t) want : 0))
-                                       : (cell_bytes(g, kv_, mtp_) * (uint64_t) want);
-    const uint64_t cells = base_r0_cells + (uint64_t) slots_ * (4ull << 20);
-    const uint64_t pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
-    kv_pool_.pool.set_budget(pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_));
+    uint64_t need = sz.need;
+    uint64_t cells = sz.cells;
+    uint64_t pool_cells = sz.cells;
     if (tp_sdsa_sharded_) {
+        const uint64_t tp_cell_b = sdsa_cell_bytes(g, kv_) + (tp_mtp_sharded_ ? mtp_cell_bytes(g, kv_) : 0);
+        const uint64_t base_r0_cells = tp_cell_b * local_ctx + ((mtp_ && !tp_mtp_sharded_) ? mtp_cell_bytes(g, kv_) * (uint64_t) want : 0);
+        cells = base_r0_cells + (uint64_t) slots_ * (4ull << 20);
+        pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
+        kv_pool_.pool.set_budget(pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, verify_rows_, tp_size_));
         const uint64_t peer_cells = (uint64_t) ((double) (tp_cell_b * local_ctx) * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
         for (int r = 1; r < tp_size_; ++r) tp_kv_pool_[r].pool.set_budget(peer_cells);
         basalt::log::info("basalt mistral5",
                           "Split-KV: %d ranks, local_ctx=%llu, kv_mult=%.2fx, peer KV pool=%.0f MiB each (rank 0 cells=%.0f MiB%s)",
                           tp_size_, (unsigned long long) local_ctx, kv_mult_, (double) peer_cells / 1048576.0,
                           (double) pool_cells / 1048576.0, tp_mtp_sharded_ ? ", incl. MTP" : "");
+        need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_, verify_rows_, tp_size_), slots_, req.diag_tier_frozen) +
+               batch_bytes(g, batch_rows_, verify_rows_, want) + kModuleRoom;
+    } else {
+        kv_pool_.pool.set_budget(sz.pool);
     }
-    const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_, tp_size_), slots_, req.diag_tier_frozen) +
-                          batch_bytes(g, batch_rows_, want) + kModuleRoom;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) pool_cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, tp_size_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, verify_rows_, tp_size_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+    if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -1265,12 +1324,9 @@ bool Mistral5Model::tp_keep_homes() const {
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
-bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
-                              std::string& err) {
-    (void) free_b;
+bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
-    uint64_t slot = 0;
-    for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
+    const uint64_t slot = expert_slot(pack_.experts);
     const int layers = (int) pack_.experts.size();
     stage_slot_ = slot;
     core::ExpertTierSpec s;
@@ -1417,6 +1473,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.peer_no_stage = tp_peer_ep_no_stage_;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+    s.sparse_down = true;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -1426,8 +1483,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    core::ExpertTier::Reserve res;
-    res.copies = need;
+    core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
     if (keep_homes) {
         const uint64_t prompt_chunk_room = PromptPath::reserve_bytes(g, ctx_, PromptPath::tp_max_chunk()) +
                                            (tp_peer_ep_no_stage_ ? (32ull << 20) : 0ull) +
@@ -1440,37 +1496,75 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
                                               ((mtp_ && !tp_mtp_sharded_) ? mtp_cell_bytes(g, kv_) * (uint64_t) ctx_ : 0))
                                            : (cell_bytes(g, kv_, mtp_) * (uint64_t) ctx_);
         const uint64_t r0_pool_cells = (uint64_t) ((double) base_r0_cells * kv_mult_) + (uint64_t) slots_ * (4ull << 20);
-        const uint64_t r0_kv_budget = r0_pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, tp_size_);
-        const uint64_t all_slots_need = r0_kv_budget + batch_bytes(g, batch_rows_, ctx_) + kModuleRoom;
+        const uint64_t r0_kv_budget = r0_pool_cells + (uint64_t) slots_ * slot_bytes(g, mtp_, verify_rows_, tp_size_);
+        const uint64_t all_slots_need = r0_kv_budget + batch_bytes(g, batch_rows_, verify_rows_, ctx_) + kModuleRoom;
         res.homes = all_slots_need + transient_room;
+        res.beside_homes = res.homes - kModuleRoom;
+        res.modules = kModuleRoom;
         basalt::log::info("basalt mistral5",
                           "TP=%d homes reserve: %.0f MiB (KV %.0f + scratch %.0f + modules %.0f + prompt/vision %.0f)",
                           tp_size_, (double) res.homes / kMiB, (double) r0_kv_budget / kMiB,
-                          (double) batch_bytes(g, batch_rows_, ctx_) / kMiB, (double) kModuleRoom / kMiB,
+                          (double) batch_bytes(g, batch_rows_, verify_rows_, ctx_) / kMiB, (double) kModuleRoom / kMiB,
                           (double) transient_room / kMiB);
-    } else {
-        // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-        const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
-        res.homes = need + prompt_room;
     }
-    res.per_off = 2 * slot;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
-    res.modules = kModuleRoom;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
+}
+
+bool Mistral5Model::pack_paired_downs(std::string& err) {
+    if (slots_ > 1 || tp_size_ > 1) return true;   // keep paired layout for solo single-card windows only
+    namespace mx = basalt::prefill::mxfp8;
+    auto fits = [](const Mx8& m) {
+        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
+    };
+    size_t max_b = 0;
+    auto check_m = [&](const Mx8& m) {
+        if (fits(m)) max_b = std::max(max_b, mx8_bytes(m.rows, m.K));
+    };
+    for (const BlockWeights& b : blocks_) {
+        if (b.b.kind == Kind::Mlp) check_m(b.down);
+        if (b.moe.layer >= 0) check_m(b.moe.sh_down);
+    }
+    if (mtp_) check_m(mtp_w_.moe.sh_down);
+    if (max_b == 0) return true;
+    void* scr = nullptr;
+    const size_t sb = max_b + 64;
+    if (cudaMalloc(&scr, sb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "out of device memory packing paired MXFP8 down weights";
+        return false;
+    }
+    bool ok = true;
+    auto pack_m = [&](Mx8& m) {
+        if (!ok || !fits(m)) return;
+        bool packed = false;
+        if (!kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, scr, sb, packed)) {
+            err = "paired MXFP8 down pack failed";
+            ok = false;
+            return;
+        }
+        m.paired = packed;
+    };
+    for (BlockWeights& b : blocks_) {
+        if (b.b.kind == Kind::Mlp) pack_m(b.down);
+        if (b.moe.layer >= 0) pack_m(b.moe.sh_down);
+    }
+    if (mtp_) pack_m(mtp_w_.moe.sh_down);
+    cudaFree(scr);
+    return ok;
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
-    // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
-    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
-    // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
-    // (every layer against two).
+    if (!pack_paired_downs(err)) return {model::Status::Error, "mistral5: " + err};
+    // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
+    // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
+    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
+    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
     prompt_reserve_bytes_ = 0;
     if (tier_->main_card_homes() > 0) {
         int max_off = 0;

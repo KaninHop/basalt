@@ -737,14 +737,14 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
     }
     // the encoder's buffers: when running on the main card, take what is free above the tier's floor, else lend slots
-    // from the tier and map them back after the encode (idea from #3055 by fortun8te). When resident on a peer card
-    // (e.g. RTX 3090), the peer's reserve covers the transient workspace without disturbing the main card or prompt lanes.
+    // from the tier (copies) or shrink grown ext slots (homes) for the encode and restore after it (idea from #3055 by fortun8te).
+    // When resident on a peer card (e.g. RTX 3090), the peer's reserve covers the transient workspace without disturbing the main card or prompt lanes.
     std::string err;
     core::ExpertTier* tier = same_dev ? m_.tier() : nullptr;
     const uint64_t room = enc.region_bytes();
+    size_t free_b = 0, total_b = 0;
     bool lend = false;
     if (same_dev) {
-        size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
         lend = tier && free_b < tier->free_floor() + room;
     }
@@ -753,17 +753,29 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        if (!tier->lend(room))
+        if (tier->partial_lend()) {
+            if (!tier->lend(room))
+                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                  " MiB)"};
+        } else if (tier->main_card_homes() > 0) {
+            tier->shrink();
+        } else {
+            tier->lend_all();
+        }
+        tier->settle();
+        const auto status = core::gpu_mem_info(&free_b, &total_b);
+        if (status != cudaSuccess || free_b < tier->free_floor() + room) {
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+            if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB)"};
+                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+        }
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
     if (lend) {
         std::string rerr;
-        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
-        tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+        if (!prompt_->restore_tier(stream_, rerr)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
