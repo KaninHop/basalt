@@ -140,5 +140,71 @@ class EmptyRead(unittest.TestCase):
         self.assertEqual(t["prompt_n"], 20)
 
 
+class DeferredBatchRead(unittest.TestCase):
+    """A deferred ragged batch prefill: DONE reports pre-admit work only; BDONE carries the slot's deferred timing."""
+
+    def test_deferred_bdone_accumulates_prompt_and_net_read_ms(self):
+        e = engine(batch=4)
+        e.read_ms = 0.0
+        e.net_read = None
+        last0 = e.last
+        carry, first = [0, 0, 0], []
+        # DONE before deferred prefill runs: 1.0 ms setup, 0 tokens read, 0.0 ms net read
+        e._parse_done("DONE 0 80000 1.0 0.0 length 0 0 0 0 0 0 0 0.0 0 0 0 0.0")
+        e._carry_run(carry, first, last0, False)
+        # BDONE after deferred prefill finishes: 12000.0 ms prompt, 11950.0 ms net read, 80000 tokens
+        e._bdone_last("BDONE 0 64 stop 450.0 30 60 12 100 200 10 0 12000.0 11950.0 80000".split())
+        e._carry_run(carry, first, last0, True)
+        self.assertEqual(e.read_ms, 12001.0)
+        self.assertEqual(e.net_read, (11950.0, 80000))
+        self.assertEqual(e.last["prompt_ms"], 12001.0)
+        self.assertEqual(e.last["read_ms"], 11950.0)
+        self.assertEqual(e.last["read_n"], 80000)
+        self.assertEqual(e.last["prompt_read"], 80000)
+        t = request_timings(80000, 64, e.last)
+        self.assertEqual(t["prompt_ms"], 12001.0)
+        self.assertEqual(t["prompt_per_second"], round(80000 / 12.001, 1))
+        self.assertEqual(t["read_ms"], 11950.0)
+        self.assertEqual(t["read_per_second"], round(80000 / 11.950, 1))
+
+    def test_yielded_solo_then_deferred_batch_sums_both_runs(self):
+        e = engine(batch=4)
+        e.read_ms = 0.0
+        e.net_read = None
+        last0 = e.last
+        carry, first = [0, 0, 0], []
+        # run 1: yielded solo read (40000 tokens in 6000 ms, net 5900 ms, reused 1000)
+        e._parse_done("DONE 0 80000 6000.0 0.0 cancel 0 0 1000 0 0 0 0 0.0 40000 0 0 5900.0")
+        e._carry_run(carry, first, last0, False)
+        # run 2: resumed into deferred batch admission (pre-admit 0 read, 2.0 ms setup)
+        e._parse_done("DONE 0 80000 2.0 0.0 length 0 0 41000 0 0 0 0 0.0 0 0 0 0.0")
+        e._carry_run(carry, first, last0, False)
+        e._bdone_last("BDONE 0 50 stop 300.0 20 40 10 50 100 5 0 6500.0 6400.0 39000".split())
+        e._carry_run(carry, first, last0, True)
+        self.assertEqual(e.read_ms, 12502.0)
+        self.assertEqual(e.net_read, (12300.0, 79000))
+        self.assertEqual(e.last["reused"], 1000)
+        self.assertEqual(e.last["prompt_ms"], 12502.0)
+        self.assertEqual(e.last["read_ms"], 12300.0)
+        self.assertEqual(e.last["read_n"], 79000)
+
+    def test_legacy_bdone_without_deferred_fields_unchanged(self):
+        e = engine(batch=4)
+        e.read_ms = 0.0
+        e.net_read = None
+        e._parse_done("DONE 1 1000 200.0 10.0 length 0 0 0 0 0 0 0 0.0 1000 0 1 190.0")
+        e._bdone_last("BDONE 0 30 stop 90.0 10 20 5 50 100 5 0".split())
+        self.assertEqual(e.read_ms, 200.0)
+        self.assertEqual(e.net_read, (190.0, 1000))
+        self.assertEqual(e.last["prompt_ms"], 200.0)
+        self.assertEqual(e.last["read_ms"], 190.0)
+        self.assertEqual(e.last["prompt_read"], 1000)
+
+    def test_bpl_counts_as_slot_progress(self):
+        from serve.engine.process_control import slot_progress
+        self.assertTrue(slot_progress("BPL 0 4096 8192 600 6800.0"))
+        self.assertFalse(slot_progress("BPL 0 4096"))
+
+
 if __name__ == "__main__":
     unittest.main()

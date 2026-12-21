@@ -149,6 +149,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         sl.p += T;
         sl.x = sl.pend[(size_t) T - 1];
         sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
+        sl.pend_read_n += T;
+        sl.pend_read_ms += w.win_ms;
+        sl.pend_prompt_ms += w.win_ms;
         w.kept = T;
         w.a = 0;
         w.line.clear();
@@ -350,23 +353,40 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             ++first->windows;
         }
         if (sl.p == sl.pend_root) {
+            const Clock::time_point ckpt0 = Clock::now();
             if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                 return false;
             }
             if (!sl.pend.empty()) ckd_finish();
+            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
             sl.pend_root = -1;
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
         }
         if (sl.p == sl.pend_check) {
+            const Clock::time_point ckpt0 = Clock::now();
             if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                 return false;
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
             if (!sl.pend.empty()) ckd_finish();
+            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
             sl.pend_check = -1;
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+        }
+        if (sl.pend.empty()) {
+            sl.t0 = Clock::now();
+            if (sl.pend_deferred) ++sl.pend_read_n;
+        }
+        const Clock::time_point now_pl = Clock::now();
+        if (sl.pend_deferred &&
+            (sl.pend.empty() || std::chrono::duration<double, std::milli>(now_pl - sl.pend_pl_at).count() >= 250.0)) {
+            sl.pend_pl_at = now_pl;
+            const double win_tok_s = (w.win_ms > 0.5 && T >= 16) ? (1000.0 * T / w.win_ms) : 0.0;
+            std::printf("BPL %d %lld %lld %.0f %.1f\n", b, (long long) sl.p, (long long) sl.pend_prompt_n,
+                        sl.pend_pre_prompt_ms + sl.pend_prompt_ms, win_tok_s);
+            std::fflush(stdout);
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -484,10 +504,20 @@ void Runtime::end_slot(int b, const char* fin) {
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
+    const double ms = (sl.pend_deferred && !sl.pend.empty())
+                          ? 0.0
+                          : std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+    if (sl.pend_deferred) {
+        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f %.1f %lld\n", b,
+                    (long long) sl.produced, fin, ms, (long long) sl.drafts_accepted, (long long) sl.drafts_offered,
+                    (long long) sl.windows, (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded,
+                    (long long) lc.files, sl.pend_prompt_ms, sl.pend_read_ms, (long long) sl.pend_read_n);
+    } else {
+        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b,
+                    (long long) sl.produced, fin, ms, (long long) sl.drafts_accepted, (long long) sl.drafts_offered,
+                    (long long) sl.windows, (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded,
+                    (long long) lc.files);
+    }
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();
@@ -503,6 +533,24 @@ void Runtime::end_slot(int b, const char* fin) {
                           (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
     }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
+        if (sl.pend_deferred) {
+            const int64_t fresh = std::max<int64_t>(0, sl.pend_prompt_n - sl.pend_resume);
+            const int64_t tot_read_n = sl.pend_pre_read_n + sl.pend_read_n;
+            const double tot_prompt_ms = sl.pend_pre_prompt_ms + sl.pend_prompt_ms;
+            const double tot_read_ms = sl.pend_pre_read_ms + sl.pend_read_ms;
+            char read_txt[64];
+            if (tot_read_n < fresh)
+                std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) tot_read_n, (long long) fresh);
+            else
+                std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
+            char prompt_txt[256];
+            std::snprintf(prompt_txt, sizeof prompt_txt,
+                          "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                          (long long) sl.pend_prompt_n, (long long) sl.pend_resume, read_txt,
+                          tot_prompt_ms, tot_prompt_ms > 0 ? 1000.0 * tot_read_n / tot_prompt_ms : 0.0,
+                          tot_read_ms, tot_read_ms > 0 ? 1000.0 * tot_read_n / tot_read_ms : 0.0);
+            sl.sum_prompt = prompt_txt;
+        }
         if (sl.first_token_timing && sl.first_token_timing->emitted)
             basalt::log::info("basalt serve", "%s", sl.first_token_timing->line().c_str());
         const double all_ms = sl.sum_ms + ms;

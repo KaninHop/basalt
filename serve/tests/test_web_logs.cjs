@@ -310,4 +310,27 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   assert.equal((listeners.get("visibilitychange") || new Set()).size, 0, "stop() unregisters visibilitychange");
 }
 
+// topbar.js realRead / bestRead ignore impossible read rates (e.g. deferred prefill ms=0.01s)
+{
+  const barCtx = vm.createContext({
+    console, setTimeout, clearTimeout,
+    window: { addEventListener() {}, removeEventListener() {}, location: { host: "localhost" } },
+    document: { addEventListener() {}, removeEventListener() {}, querySelector() { return null; } },
+    location: { host: "localhost" },
+    BTI18N: { t: k => k, names: { en: "English" }, lang: "en", onChange() {} },
+    BTLock: { key: () => "" },
+  });
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "../web/topbar.js"), "utf8") + "\nglobalThis.__r = { realRead, bestRead };",
+    barCtx,
+    { filename: "topbar.js" }
+  );
+  const bogus = { id: "r_bad", prompt_tokens: 81975, reused: 0, prompt_ms: 10, time: 1 };
+  const valid = { id: "r_ok", prompt_tokens: 104717, reused: 0, prompt_ms: 17040, time: 2 };
+  assert.equal(barCtx.__r.realRead(bogus), false, "realRead rejects > 200k tok/s bogus deferred read");
+  assert.equal(barCtx.__r.realRead(valid), true, "realRead accepts normal ~6k tok/s read");
+  const picked = barCtx.__r.bestRead({}, [bogus, valid]);
+  assert.equal(picked && picked.id, "r_ok", "bestRead skips impossible rate and picks valid read");
+}
+
 console.log("Log SSE parser and web log handler: passed");

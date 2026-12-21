@@ -542,6 +542,16 @@ public:
         int64_t pend_root = -1;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
+        bool pend_deferred = false;        ///< request deferred prompt prefill into `pend`
+        int64_t pend_prompt_n = 0;         ///< full prompt length n
+        int64_t pend_resume = 0;           ///< cached/reused prefix tokens
+        int64_t pend_pre_read_n = 0;       ///< newly read tokens already completed before admission
+        double pend_pre_prompt_ms = 0.0;   ///< prompt_ms already reported on DONE before admission
+        double pend_pre_read_ms = 0.0;     ///< net read_ms already reported on DONE before admission
+        int64_t pend_read_n = 0;           ///< deferred prompt tokens processed in this slot
+        double pend_prompt_ms = 0.0;       ///< deferred prompt wall ms in this slot (prefill + checkpoints)
+        double pend_read_ms = 0.0;         ///< deferred net prefill ms in this slot (excluding checkpoints)
+        Clock::time_point pend_pl_at{};    ///< last BPL emission time for throttling
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

@@ -80,7 +80,8 @@ Flow Request::complete() {
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
     fresh = n - resume;
-    read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
+    const int64_t pre_admit_read_n = (defer_read >= 0) ? std::clamp<int64_t>(defer_read - resume, 0, fresh) : fresh;
+    read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : pre_admit_read_n;
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)
@@ -170,6 +171,16 @@ Flow Request::complete() {
                 if (root_at > defer_read) sl.pend_root = root_at;
                 if (turn_at > defer_read) sl.pend_check = turn_at;
                 sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
+                sl.pend_deferred = true;
+                sl.pend_prompt_n = n;
+                sl.pend_resume = resume;
+                sl.pend_pre_read_n = read_n;
+                sl.pend_pre_prompt_ms = prompt_ms;
+                sl.pend_pre_read_ms = read_ms;
+                sl.pend_read_n = 0;
+                sl.pend_prompt_ms = 0.0;
+                sl.pend_read_ms = 0.0;
+                sl.pend_pl_at = Clock::now();
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();

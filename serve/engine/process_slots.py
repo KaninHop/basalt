@@ -117,6 +117,22 @@ class EngineSlots:
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
             if len(f) >= 12 and f[11].isdigit():                  # the lookups whose expert came off the SSD
                 counts.update(file_reads=int(f[11]))
+        if len(f) >= 15:
+            try:
+                defer_prompt_ms = float(f[12])
+                defer_read_ms = float(f[13])
+                defer_read_n = int(f[14])
+            except ValueError:
+                pass
+            else:
+                self.read_ms = getattr(self, "read_ms", 0.0) + defer_prompt_ms
+                prev["prompt_ms"] = float(prev.get("prompt_ms") or 0.0) + defer_prompt_ms
+                prev["prompt_read"] = int(prev.get("prompt_read") or 0) + defer_read_n
+                if prev.get("read_ms") is not None or self.net_read is not None:
+                    prev["read_ms"] = float(prev.get("read_ms") or 0.0) + defer_read_ms
+                    prev["read_n"] = int(prev.get("read_n") or 0) + defer_read_n
+                    prior_ms, prior_n = self.net_read or (0.0, 0)
+                    self.net_read = prior_ms + defer_read_ms, prior_n + defer_read_n
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 

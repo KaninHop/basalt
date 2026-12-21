@@ -444,6 +444,18 @@ class EngineBatch:
                     if line is None:
                         phase = "none"
                         raise self._died()
+                    if line.startswith("BPL "):
+                        f = line.split()
+                        if len(f) >= 6 and f[2].isdigit() and f[3].isdigit():
+                            self._note_read(["PL", f[2], f[3], f[4], f[5]])
+                            try:
+                                rate = float(f[5])
+                                if rate > 0:
+                                    self.prefill_tok_s_mean = rate
+                            except ValueError:
+                                pass
+                            clock.live(f[2], f[3])
+                        continue
                     if line.startswith("BP "):                  # a kept pick's logprobs, ahead of its BT line
                         slot_lp.append(logprob_line(line.split()[2:]))
                         continue

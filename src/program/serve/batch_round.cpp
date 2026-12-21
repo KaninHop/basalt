@@ -612,8 +612,13 @@ bool Runtime::batch_round() {
                     const Clock::time_point pt0 = Clock::now();
                     const basalt::model::Result pr = ss[0]->prefill_batch(ss.data(), preqs.data(), (int) run_slots.size());
                     const Clock::time_point pt1 = Clock::now();
-                    gap_work_ms += std::chrono::duration<double, std::milli>(pt1 - pt0).count();
+                    const double batch_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
+                    gap_work_ms += batch_ms;
                     if (!pr.ok()) return failed(pr.message);
+                    int64_t batch_toks = 0;
+                    for (size_t i = 0; i < run_slots.size(); ++i) batch_toks += preqs[i].n_tokens;
+                    const double batch_tok_s = batch_ms > 0.0 ? 1000.0 * (double) batch_toks / batch_ms : 0.0;
+                    bool emitted_bpl = false;
                     for (size_t i = 0; i < run_slots.size(); ++i) {
                         const int b = run_slots[i];
                         BSlot& sl = bs[(size_t) b];
@@ -624,33 +629,53 @@ bool Runtime::batch_round() {
                         sl.p += T;
                         sl.x = sl.pend[(size_t) T - 1];
                         sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
+                        sl.pend_read_n += T;
+                        sl.pend_read_ms += batch_ms;
+                        sl.pend_prompt_ms += batch_ms;
                         sl.gap_armed = false;
                         if (auto& first = sl.first_token_timing; first && !first->emitted) {
                             if (pt0 >= first->last) first->mark(FirstTokenTiming::Other, pt0);
                             first->mark(FirstTokenTiming::Read, pt1);
                         }
                         if (sl.p == sl.pend_root) {
+                            const Clock::time_point ckpt0 = Clock::now();
                             if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
                                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                                 return false;
                             }
                             if (!sl.pend.empty()) ckd_finish();
+                            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
                             sl.pend_root = -1;
                             if (auto& first = sl.first_token_timing; first && !first->emitted)
                                 first->mark(FirstTokenTiming::Checkpoint, Clock::now());
                         }
                         if (sl.p == sl.pend_check) {
+                            const Clock::time_point ckpt0 = Clock::now();
                             if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
                                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                                 return false;
                             }
                             if (!sl.pend.empty()) ckd_finish();
+                            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
                             sl.pend_check = -1;
                             if (auto& first = sl.first_token_timing; first && !first->emitted)
                                 first->mark(FirstTokenTiming::Checkpoint, Clock::now());
                         }
-                        if (sl.pend.empty()) decoding_slots.push_back(b);
+                        if (sl.pend.empty()) {
+                            sl.t0 = Clock::now();
+                            if (sl.pend_deferred) ++sl.pend_read_n;
+                            decoding_slots.push_back(b);
+                        }
+                        const Clock::time_point now_pl = Clock::now();
+                        if (sl.pend_deferred &&
+                            (sl.pend.empty() || std::chrono::duration<double, std::milli>(now_pl - sl.pend_pl_at).count() >= 250.0)) {
+                            sl.pend_pl_at = now_pl;
+                            std::printf("BPL %d %lld %lld %.0f %.1f\n", b, (long long) sl.p, (long long) sl.pend_prompt_n,
+                                        sl.pend_pre_prompt_ms + sl.pend_prompt_ms, batch_tok_s);
+                            emitted_bpl = true;
+                        }
                     }
+                    if (emitted_bpl) std::fflush(stdout);
                     if (decoding_slots.empty()) return true;
                     act = std::move(decoding_slots);
                     any_reading = false;

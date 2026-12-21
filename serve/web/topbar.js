@@ -12,9 +12,10 @@ const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */
 const MIN_READ = 512;
+const MAX_READ_TOK_S = 200000;
 const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
-const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
 const readRate = x => readOf(x) / (x.prompt_ms / 1000);
+const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ && readRate(x) <= MAX_READ_TOK_S;
 // the server's best prefill; without one, the fastest real read among the listed requests
 function bestRead(best, reqs) {
   if (best.prefill) return best.prefill;

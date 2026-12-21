@@ -190,6 +190,8 @@ def slot_progress(line: str) -> bool:
     BP carries the logprobs for a BT that follows, and an empty BT carries no tokens: neither proves a slot moved, so
     neither refreshes the shared `batch_progress` a waiting request uses as progress.
     """
+    if line.startswith("BPL "):
+        return len(line.split()) >= 6
     if line.startswith("BT "):
         return len(line.split()) >= 3
     return line.startswith("BDONE ")
