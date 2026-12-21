@@ -1959,6 +1959,7 @@ void warm_sdsa_kernels() {
     (void) cudaFuncGetAttributes(&fa, idx_scores_decode_split_kernel);
     (void) cudaFuncGetAttributes(&fa, idx_topk_reg8k_kernel);
     (void) cudaFuncGetAttributes(&fa, idx_topk_kernel);
+    (void) cudaFuncGetAttributes(&fa, idx_topk_sampled_kernel);
     (void) cudaFuncGetAttributes(&fa, idx_topk_two_sweep_kernel);
     (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<true>);
     (void) cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<false, true>);

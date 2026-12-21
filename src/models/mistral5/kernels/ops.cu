@@ -1139,6 +1139,7 @@ void warm_ops_kernels() {
     (void) cudaFuncGetAttributes(&fa, gdp_prep_kernel);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_kernel);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_segs_kernel);
+    (void) cudaFuncGetAttributes(&fa, gdp_history_kernel);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<2>);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<3>);
     (void) cudaFuncGetAttributes(&fa, gdp_conv_prep_rows_kernel<4>);
@@ -1150,7 +1151,12 @@ void warm_ops_kernels() {
     (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<1>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<2>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<3, 4>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_kernel<4>);
+    (void) cudaFuncGetAttributes(&fa, gdp_commit_kernel<1>);
+    (void) cudaFuncGetAttributes(&fa, gdp_commit_kernel<2>);
+    (void) cudaFuncGetAttributes(&fa, gdp_commit_kernel<3>);
+    (void) cudaFuncGetAttributes(&fa, gdp_commit_kernel<4>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<1>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<2>);
     (void) cudaFuncGetAttributes(&fa, gdp_scan_segs_kernel<3>);
