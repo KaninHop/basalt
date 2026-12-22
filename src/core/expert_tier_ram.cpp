@@ -226,8 +226,8 @@ void ExpertTier::init_sparse_down() {
             s_.layers[(size_t) l].blob_bytes != f.bytes)
             return;
     }
-    if (kc::cpu_avx512_ok() && homes_.file == 0 && homes_.main == 0 && peers_.empty() && !any_per_expert() &&
-        cover_ == n_expert_) {
+    if ((kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) && homes_.file == 0 && homes_.main == 0 && peers_.empty() &&
+        !any_per_expert() && cover_ == n_expert_) {
         const auto t0 = std::chrono::steady_clock::now();
         const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
         std::atomic<int> next{0};
