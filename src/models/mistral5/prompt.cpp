@@ -404,6 +404,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         close_peer_ep();
         return false;
     }
+    // Never stage a peer whose W_down layout differs from the main card (e.g. an SM86 row-major peer falling back
+    // from PeerEp while Rank 0 uses column-major sparse_down): decode windows handle per-card layouts safely.
+    for (size_t c = 0; c < tier->peers().size(); ++c) {
+        if (tier->peer_sparse_down(c) == tier->sparse_down()) continue;
+        const bool ep_active = peer_ep_ && c < ep_peers_.size() && ep_peers_[c].active;
+        if (!ep_active) {
+            basalt::log::warn("basalt mistral5",
+                              "prompt path: peer card %zu W_down layout (%s) differs from main card (%s) without PeerEp; "
+                              "falling back to decode windows",
+                              c, tier->peer_sparse_down(c) ? "col-major" : "row-major",
+                              tier->sparse_down() ? "col-major" : "row-major");
+            return fallback();
+        }
+    }
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&]() -> uint64_t {
