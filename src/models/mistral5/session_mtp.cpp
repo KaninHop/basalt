@@ -2,6 +2,7 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/mx_screen.hpp"
@@ -653,7 +654,8 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
         return {};
     }
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if ((m_.tp_size() <= 1 || (m_.tier() && m_.tier()->closed_wanted(0) > 0)) && !prompt_end(err))
+        return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }
