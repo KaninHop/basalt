@@ -19,7 +19,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if ((m_.tp_size() <= 1 || (m_.tier() && m_.tier()->closed_wanted(0) > 0)) && !prompt_end(err))
+        return {model::Status::Error, "mistral5: " + err};
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
