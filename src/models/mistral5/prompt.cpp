@@ -1215,7 +1215,6 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
             p.eb.bounds = (int32_t*) a((size_t) (std::max(p.mmq_max_m, 1) + 1) * 4);
             p.eb.tok = (int32_t*) a((size_t) P * 4);
             p.eb.dst = (int32_t*) a((size_t) P * 4);
-            p.eb.exp = (int32_t*) a((size_t) P * 4);
             p.up_ptrs = (const void**) a(ptr_n * sizeof(void*));
             p.dn_ptrs = (const void**) a(ptr_n * sizeof(void*));
             p.local_map = (int16_t*) a((size_t) NL * NE * sizeof(int16_t));
@@ -1240,7 +1239,6 @@ bool PromptPath::open_peer_ep(int max_rows, std::string& err) {
             p.eb.bounds = (int32_t*) a((size_t) (NE + 1) * 4);
             p.eb.tok = (int32_t*) a((size_t) P * 4);
             p.eb.dst = (int32_t*) a((size_t) P * 4);
-            p.eb.exp = (int32_t*) a((size_t) P * 4);
             p.eb.blk = (int32_t*) a((size_t) (NE + 1) * 4);
             p.eb.xq_h = a(mx::act_bytes(P, F));
             p.xq_lat = a(mx::act_bytes(R, LT));
@@ -1379,7 +1377,7 @@ bool PromptPath::experts_ep_start(int l, const int32_t* ids, const float* rw, in
                     cudaMemcpyAsync(p.rw, p.h_rw, (size_t) pairs * 4, cudaMemcpyHostToDevice, p.st);
                 }
                 map_local_ids(p.ids, p.local_map + (size_t) l * NE, p.ids_filt, pairs, p.st);
-                bk::moe_sort(p.ids_filt, n, k, M, p.eb.sort_scr, p.eb.bounds, p.eb.tok, p.eb.dst, p.eb.exp, p.st);
+                bk::moe_sort(p.ids_filt, n, k, M, p.eb.sort_scr, p.eb.bounds, p.eb.tok, p.eb.dst, nullptr, p.st);
                 mmq::gather_q8_bounded(p.xq_src, n, p.eb.tok, p.eb.bounds + M, p.xq_lat, pairs, LT, p.st);
                 const int64_t opt_r = std::max<int64_t>(16, std::min<int64_t>(n, (int64_t) pairs / std::max(NE, 1) * 2));
                 const size_t ptr_base = (size_t) l * p.mmq_max_m;
