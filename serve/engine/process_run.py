@@ -92,6 +92,7 @@ class EngineRun:
         lines, log = self.lines, self.log
         slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
+        last_proto = None
         try:
             for line in proc.stdout:
                 line = engine_line(line)
@@ -117,6 +118,7 @@ class EngineRun:
                         ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                         self.conversation_totals = ct
                     continue
+                last_proto = line
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     trace_q.put(line)
                     continue
@@ -153,8 +155,8 @@ class EngineRun:
             pass
         finally:
             self.ended = True                           # output closed: it is gone
-            if line and line.startswith("ERR"):         # why it exited, when no request read it
-                self.last_err = line[4:].strip()
+            if last_proto and last_proto.startswith("ERR"):   # why it exited, when no request read it
+                self.last_err = last_proto[4:].strip()
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)

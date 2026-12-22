@@ -47,17 +47,20 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             }
         }
         core::ExpertTier* const tier = m_.tier();
-        bool lent = false;
-        for (int attempt = 0;; ++attempt) {
+        const bool has_homes = tier->main_card_homes() > 0;
+        KvEnsureState st;
+        bool closed_prompt = false;
+        for (;;) {
             bool all_ok = true;
             bool pool_short = false;
             std::string e;
             const uint64_t prompt_room = m_.prompt_room();
+            const uint64_t keep0 = kv_ensure_keep_free(tier->free_floor(), prompt_room, st);
             int backed_r = 0;
             for (; backed_r < N; ++backed_r) {
                 cudaSetDevice(m_.tp_dev(backed_r));
                 bool sp = false;
-                const uint64_t keep = (backed_r == 0) ? (tier->free_floor() + prompt_room) : (64ull << 20);
+                const uint64_t keep = (backed_r == 0) ? keep0 : (64ull << 20);
                 if (!tp_sdsa_pk_[backed_r].back(lpos, m_.tp_kv_pool(backed_r), m_.tp_stream(backed_r), sp, e, keep)) {
                     all_ok = false;
                     break;
@@ -67,7 +70,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (all_ok) {
                 cudaSetDevice(m_.device());
                 bool sp = false;
-                main_ok = pk_.back(positions, m_.kv_pool(), stream_, sp, e, tier->free_floor() + prompt_room);
+                main_ok = pk_.back(positions, m_.kv_pool(), stream_, sp, e, keep0);
                 if (!main_ok) {
                     all_ok = false;
                 }
@@ -87,33 +90,51 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 if (need > rpool.pool.free()) pool_short = true;
             }
             if (pool_short || !pk_.usable()) {
+                if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
                 refused = pool_short;
                 err = "the Split-KV caches cannot grow to " + std::to_string(positions) + " positions: " + e;
                 return false;
             }
-            if (tier->frozen() || attempt == 3) {
-                if (lent && !prompt_->restore_tier(stream_, err)) return false;
+            const KvEnsureStep step =
+                kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
+            if (step == KvEnsureStep::DropPromptRoom) {
+                st.keep_prompt = false;
+                continue;
+            }
+            if (step == KvEnsureStep::Refuse) {
+                if (!closed_prompt && prompt_->began()) {
+                    if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+                    closed_prompt = true;
+                    continue;
+                }
+                if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
                 refused = true;
                 err = "the Split-KV caches cannot grow to " + std::to_string(positions) + " positions: " + e;
                 return false;
             }
             if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-            if (attempt == 0) tier->shrink();
-            else if (attempt == 1 && tier->partial_lend() &&
-                     tier->lend(tp_sdsa_pk_[0].growth(lpos) + pk_.growth(positions) + prompt_room))
-                lent = true;
-            else {
+            closed_prompt = true;
+            if (step == KvEnsureStep::Shrink) {
+                tier->shrink();
+                st.shrunk = true;
+                st.attempt = 1;
+            } else if (step == KvEnsureStep::PartialLend &&
+                       tier->lend(tp_sdsa_pk_[0].growth(lpos) + pk_.growth(positions) +
+                                  (st.keep_prompt ? prompt_room : 0))) {
+                st.lent = true;
+                st.attempt = 2;
+            } else {
                 std::string r;
-                if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+                if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
                 tier->lend_all();
-                lent = true;
-                attempt = 2;
+                st.lent = true;
+                st.attempt = 3;
             }
             tier->settle();
             if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         }
         backed_ = positions;
-        return !lent || prompt_->restore_tier(stream_, err);
+        return !st.needs_restore() || prompt_->restore_tier(stream_, err);
     }
     core::SharedKvPool& pool = m_.kv_pool();
     {

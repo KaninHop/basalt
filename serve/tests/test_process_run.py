@@ -26,6 +26,10 @@ for line in sys.stdin:
         print("ERR old child", flush=True)
     elif line.startswith("GEN "):
         print("T 7", flush=True)
+    elif line == "ERR_INFO\\n":
+        print("ERR ragged failure", flush=True)
+        print("INFO running=0", flush=True)
+        break
     else:
         print("TRACE " + line.strip(), flush=True)
 """
@@ -180,3 +184,13 @@ class ProcessRunTest(unittest.TestCase):
         self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
         e.unload()
         self.assertTrue(all(p.poll() is not None for p in self.children))
+
+    def test_trailing_info_does_not_hide_last_err(self):
+        e = self.engine
+        self.start()
+        reader = e.pump
+        e._send("ERR_INFO")
+        reader.join(timeout=5)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(e.last_err, "ragged failure")
+        self.assertIn("after it reported: ragged failure", e.death_note())

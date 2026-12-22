@@ -167,7 +167,9 @@ bool Runtime::drain_split_pipeline() {
     std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
     if (!job) return true;
     if (!job->res.ok()) {
+        basalt::log::error("basalt serve", "%s", job->res.message.c_str());
         std::printf("ERR %s\n", job->res.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     std::vector<int> kept;
@@ -192,14 +194,18 @@ bool Runtime::drain_split_pipeline() {
         }
     }
     if (const basalt::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
+        basalt::log::error("basalt serve", "%s", r.message.c_str());
         std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     if (!dp.ds.empty()) {
         const basalt::model::Result r =
             dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         for (size_t k = 0; k < job->slots.size(); ++k) job->wins[k].drafting = r.ok() && job->wins[k].want > 0;
@@ -233,7 +239,9 @@ bool Runtime::batch_round() {
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
     } const round_out{*this};
     const auto failed = [&](const std::string& m) {
+        basalt::log::error("basalt serve", "%s", m.c_str());
         std::printf("ERR %s\n", m.c_str());
+        std::fflush(stdout);
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
@@ -625,71 +633,82 @@ bool Runtime::batch_round() {
                     const Clock::time_point pt1 = Clock::now();
                     const double batch_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
                     gap_work_ms += batch_ms;
-                    if (!pr.ok()) return failed(pr.message);
-                    int64_t batch_toks = 0;
-                    for (size_t i = 0; i < run_slots.size(); ++i) batch_toks += preqs[i].n_tokens;
-                    const double batch_tok_s = batch_ms > 0.0 ? 1000.0 * (double) batch_toks / batch_ms : 0.0;
-                    bool emitted_bpl = false;
-                    for (size_t i = 0; i < run_slots.size(); ++i) {
-                        const int b = run_slots[i];
-                        BSlot& sl = bs[(size_t) b];
-                        const int T = preqs[i].n_tokens;
-                        sl.ids.insert(sl.ids.end(), tok_bufs[i].begin(), tok_bufs[i].end());
-                        if (sl.sfx)
-                            for (int j = 0; j < T; ++j) sl.sfx->append(sl.pend[(size_t) j]);
-                        sl.p += T;
-                        sl.x = sl.pend[(size_t) T - 1];
-                        sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
-                        sl.pend_read_n += T;
-                        sl.pend_read_ms += batch_ms;
-                        sl.pend_prompt_ms += batch_ms;
-                        sl.gap_armed = false;
-                        if (auto& first = sl.first_token_timing; first && !first->emitted) {
-                            if (pt0 >= first->last) first->mark(FirstTokenTiming::Other, pt0);
-                            first->mark(FirstTokenTiming::Read, pt1);
-                        }
-                        if (sl.p == sl.pend_root) {
-                            const Clock::time_point ckpt0 = Clock::now();
-                            if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
-                                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-                                return false;
+                    if (pr.status == basalt::model::Status::Refused) {
+                        basalt::log::warn("basalt serve",
+                                          "ragged prefill refused (%s); falling back to decode windows for this round",
+                                          pr.message.c_str());
+                    } else if (!pr.ok()) {
+                        return failed(pr.message);
+                    } else {
+                        int64_t batch_toks = 0;
+                        for (size_t i = 0; i < run_slots.size(); ++i) batch_toks += preqs[i].n_tokens;
+                        const double batch_tok_s = batch_ms > 0.0 ? 1000.0 * (double) batch_toks / batch_ms : 0.0;
+                        bool emitted_bpl = false;
+                        for (size_t i = 0; i < run_slots.size(); ++i) {
+                            const int b = run_slots[i];
+                            BSlot& sl = bs[(size_t) b];
+                            const int T = preqs[i].n_tokens;
+                            sl.ids.insert(sl.ids.end(), tok_bufs[i].begin(), tok_bufs[i].end());
+                            if (sl.sfx)
+                                for (int j = 0; j < T; ++j) sl.sfx->append(sl.pend[(size_t) j]);
+                            sl.p += T;
+                            sl.x = sl.pend[(size_t) T - 1];
+                            sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
+                            sl.pend_read_n += T;
+                            sl.pend_read_ms += batch_ms;
+                            sl.pend_prompt_ms += batch_ms;
+                            sl.gap_armed = false;
+                            if (auto& first = sl.first_token_timing; first && !first->emitted) {
+                                if (pt0 >= first->last) first->mark(FirstTokenTiming::Other, pt0);
+                                first->mark(FirstTokenTiming::Read, pt1);
                             }
-                            if (!sl.pend.empty()) ckd_finish();
-                            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
-                            sl.pend_root = -1;
-                            if (auto& first = sl.first_token_timing; first && !first->emitted)
-                                first->mark(FirstTokenTiming::Checkpoint, Clock::now());
-                        }
-                        if (sl.p == sl.pend_check) {
-                            const Clock::time_point ckpt0 = Clock::now();
-                            if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
-                                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-                                return false;
+                            if (sl.p == sl.pend_root) {
+                                const Clock::time_point ckpt0 = Clock::now();
+                                if (!slot_turn_checkpoint(b, /*is_root=*/true)) {
+                                    basalt::log::error("basalt serve", "saving a conversation checkpoint failed: %s", err.c_str());
+                                    std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                                    std::fflush(stdout);
+                                    return false;
+                                }
+                                if (!sl.pend.empty()) ckd_finish();
+                                sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
+                                sl.pend_root = -1;
+                                if (auto& first = sl.first_token_timing; first && !first->emitted)
+                                    first->mark(FirstTokenTiming::Checkpoint, Clock::now());
                             }
-                            if (!sl.pend.empty()) ckd_finish();
-                            sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
-                            sl.pend_check = -1;
-                            if (auto& first = sl.first_token_timing; first && !first->emitted)
-                                first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+                            if (sl.p == sl.pend_check) {
+                                const Clock::time_point ckpt0 = Clock::now();
+                                if (!slot_turn_checkpoint(b, /*is_root=*/false)) {
+                                    basalt::log::error("basalt serve", "saving a conversation checkpoint failed: %s", err.c_str());
+                                    std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                                    std::fflush(stdout);
+                                    return false;
+                                }
+                                if (!sl.pend.empty()) ckd_finish();
+                                sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
+                                sl.pend_check = -1;
+                                if (auto& first = sl.first_token_timing; first && !first->emitted)
+                                    first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+                            }
+                            if (sl.pend.empty()) {
+                                sl.t0 = Clock::now();
+                                if (sl.pend_deferred) ++sl.pend_read_n;
+                                decoding_slots.push_back(b);
+                            }
+                            const Clock::time_point now_pl = Clock::now();
+                            if (sl.pend_deferred &&
+                                (sl.pend.empty() || std::chrono::duration<double, std::milli>(now_pl - sl.pend_pl_at).count() >= 250.0)) {
+                                sl.pend_pl_at = now_pl;
+                                std::printf("BPL %d %lld %lld %.0f %.1f\n", b, (long long) sl.p, (long long) sl.pend_prompt_n,
+                                            sl.pend_pre_prompt_ms + sl.pend_prompt_ms, batch_tok_s);
+                                emitted_bpl = true;
+                            }
                         }
-                        if (sl.pend.empty()) {
-                            sl.t0 = Clock::now();
-                            if (sl.pend_deferred) ++sl.pend_read_n;
-                            decoding_slots.push_back(b);
-                        }
-                        const Clock::time_point now_pl = Clock::now();
-                        if (sl.pend_deferred &&
-                            (sl.pend.empty() || std::chrono::duration<double, std::milli>(now_pl - sl.pend_pl_at).count() >= 250.0)) {
-                            sl.pend_pl_at = now_pl;
-                            std::printf("BPL %d %lld %lld %.0f %.1f\n", b, (long long) sl.p, (long long) sl.pend_prompt_n,
-                                        sl.pend_pre_prompt_ms + sl.pend_prompt_ms, batch_tok_s);
-                            emitted_bpl = true;
-                        }
+                        if (emitted_bpl) std::fflush(stdout);
+                        if (decoding_slots.empty()) return true;
+                        act = std::move(decoding_slots);
+                        any_reading = false;
                     }
-                    if (emitted_bpl) std::fflush(stdout);
-                    if (decoding_slots.empty()) return true;
-                    act = std::move(decoding_slots);
-                    any_reading = false;
                 }
             }
         }
@@ -732,7 +751,9 @@ bool Runtime::batch_round() {
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         for (const int b : act) {
@@ -767,7 +788,9 @@ bool Runtime::batch_round() {
     }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
+        basalt::log::error("basalt serve", "%s", r.message.c_str());
         std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     const Clock::time_point round0 = Clock::now();

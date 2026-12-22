@@ -170,7 +170,9 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         if (r.status != basalt::model::Status::Refused) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         if (sl.stop) {   // a stopped request that cannot run its window ends here
@@ -194,7 +196,7 @@ bool SessionRuntime::next_batch_window() {
         return true;
     }
     const bool ok = batch_round();
-    sched_note();
+    if (ok) sched_note();
     return ok;
 }
 
