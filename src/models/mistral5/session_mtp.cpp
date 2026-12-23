@@ -103,6 +103,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
             }
             cudaSetDevice(m_.device());
             m_.tp_ar()->sync_peers_to_rank0(vst);
+            if (!chunk) cudaEventRecord(stage_ev_[stage_slot], stream_);
         }
         return check(err);
     }

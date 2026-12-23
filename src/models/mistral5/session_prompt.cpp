@@ -538,17 +538,22 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
 
                 for (int r = 1; r < N; ++r) {
                     cudaSetDevice(m_.tp_dev(r));
-                    if (cudaStreamSynchronize(ctx.st[r]) != cudaSuccess) {
+                    const cudaError_t ce = cudaStreamSynchronize(ctx.st[r]);
+                    if (ce != cudaSuccess) {
                         cudaSetDevice(m_.tp_dev(0));
                         job.err = "ragged prefill failed on TP rank " + std::to_string(r) + " (lane " +
-                                  std::to_string(job.lane_idx) + ")";
+                                  std::to_string(job.lane_idx) + "): " + std::string(cudaGetErrorString(ce));
                         return;
                     }
                 }
                 cudaSetDevice(m_.tp_dev(0));
-                if (cudaStreamSynchronize(ctx.st[0]) != cudaSuccess) {
-                    job.err = "ragged prefill failed (lane " + std::to_string(job.lane_idx) + ")";
-                    return;
+                {
+                    const cudaError_t ce = cudaStreamSynchronize(ctx.st[0]);
+                    if (ce != cudaSuccess) {
+                        job.err = "ragged prefill failed (lane " + std::to_string(job.lane_idx) + "): " +
+                                  std::string(cudaGetErrorString(ce));
+                        return;
+                    }
                 }
                 if (!check(job.err)) return;
             } catch (const std::exception& e) {
@@ -615,15 +620,21 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         if (m_.tp_mtp_sharded()) {
             for (int r = 1; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
-                if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
+                const cudaError_t ce = cudaStreamSynchronize(m_.tp_stream(r));
+                if (ce != cudaSuccess) {
                     cudaSetDevice(m_.tp_dev(0));
-                    return {model::Status::Error, "mistral5: MTP history update failed on TP rank " + std::to_string(r)};
+                    return {model::Status::Error, "mistral5: MTP history update failed on TP rank " +
+                                                        std::to_string(r) + ": " + std::string(cudaGetErrorString(ce))};
                 }
             }
             cudaSetDevice(m_.tp_dev(0));
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: MTP history update failed after parallel prefill"};
+        {
+            const cudaError_t ce = cudaStreamSynchronize(stream_);
+            if (ce != cudaSuccess)
+                return {model::Status::Error,
+                        "mistral5: MTP history update failed after parallel prefill: " + std::string(cudaGetErrorString(ce))};
+        }
         for (const LaneJob& job : jobs) {
             for (size_t i = 0; i < job.segs.size(); ++i) {
                 const Seg& sg = job.segs[i];

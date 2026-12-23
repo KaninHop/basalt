@@ -305,6 +305,7 @@ private:
         int32_t* bounds1 = nullptr;
         int32_t* blk1 = nullptr;
         int plan_rows = 0;
+        cudaEvent_t staged = nullptr;
         std::vector<void*> bufs;
     };
     TpPrompt tp_[TpAllReduce::kMaxRanks];

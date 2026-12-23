@@ -67,10 +67,16 @@ PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
     for (int r = 1; r < m_.tp_size(); ++r) {
-        if (tp_[r].blas) {
+        if (tp_[r].blas || tp_[r].staged) {
             cudaSetDevice(m_.tp_dev(r));
-            cublasDestroy((cublasHandle_t) tp_[r].blas);
-            tp_[r].blas = nullptr;
+            if (tp_[r].blas) {
+                cublasDestroy((cublasHandle_t) tp_[r].blas);
+                tp_[r].blas = nullptr;
+            }
+            if (tp_[r].staged) {
+                cudaEventDestroy(tp_[r].staged);
+                tp_[r].staged = nullptr;
+            }
         }
     }
     if (m_.tp_size() > 1) cudaSetDevice(m_.device());
@@ -186,6 +192,11 @@ bool PromptPath::init(std::string& err) {
         }
         cublasSetMathMode(th, CUBLAS_DEFAULT_MATH);
         tp_[r].blas = th;
+        if (cudaEventCreateWithFlags(&tp_[r].staged, cudaEventDisableTiming) != cudaSuccess) {
+            cudaSetDevice(m_.device());
+            err = "cannot create TP staging event on GPU " + std::to_string(m_.tp_dev(r));
+            return false;
+        }
     }
     if (m_.tp_size() > 1) cudaSetDevice(m_.device());
     return open_bounce(err);
@@ -649,6 +660,8 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
+    for (int r = 1; r < m_.tp_size(); ++r)
+        if (tp_[r].staged) cudaEventSynchronize(tp_[r].staged);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens ? tokens[i] : 0;
         io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
@@ -661,6 +674,8 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 
 void PromptPath::stage_ragged(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
     cudaEventSynchronize(staged_);
+    for (int r = 1; r < m_.tp_size(); ++r)
+        if (tp_[r].staged) cudaEventSynchronize(tp_[r].staged);
     std::memcpy(io_h_, tokens, (size_t) rows * sizeof(int32_t));
     std::memcpy(io_h_ + kMaxChunk, positions, (size_t) rows * sizeof(int32_t));
     Work& w = *w_;
@@ -1504,6 +1519,7 @@ void PromptPath::tp_stage_tokens(int r, int rows, cudaStream_t st) {
     TpWork& tw = tp_[r].w;
     cudaMemcpyAsync(tw.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(tw.io + tw.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    if (tp_[r].staged) cudaEventRecord(tp_[r].staged, st);
 }
 
 void PromptPath::tp_plan_rows(int r, int rows, cudaStream_t st) {
