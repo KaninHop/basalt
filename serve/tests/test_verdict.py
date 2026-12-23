@@ -90,7 +90,7 @@ class _FakeEngine:
         return True
 
     def generate(self, ids, max_new, sampling, cancel, **_):
-        self.calls.append((list(ids), max_new, dict(sampling)))
+        self.calls.append((ids, max_new, dict(sampling)))
         if self._scores_by_call:
             scores = self._scores_by_call.pop(0)
         else:
@@ -185,12 +185,17 @@ class VerdictUnitTests(unittest.TestCase):
         self.assertIn(" verdict=1", sk)
 
 
+class _FakeTemplate:
+    def render(self, messages, tools=None, **_):
+        return "".join(str(m.get("content", "")) for m in messages)
+
+
 class VerdictHttpTests(unittest.TestCase):
     def setUp(self):
         self._old_env = os.environ.pop("BASALT_VERDICT_ALIAS", None)
         self.engine = _FakeEngine()
         self.tok = _FakeTokenizer()
-        self.svc = Service(self.engine, self.tok, template=None, model_name="Nano")
+        self.svc = Service(self.engine, self.tok, template=_FakeTemplate(), model_name="Nano")
         self.svc.stop_ids = set()
         self.router = Router([self.svc])
         self.server = Server(("127.0.0.1", 0), make_handler(self.router))
