@@ -1355,7 +1355,9 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
     const bool batch = !segs.empty();
     const bool fork = !chunk;
     const bool verdict_any = fork && m_.verdict_loaded() && (batch ? ctx.batch_verdict_any : verdict_on_);
-    const auto vmask_of = [&](int r) -> const uint8_t* { return batch ? ctx.row_verdict[r] : nullptr; };
+    const auto vmask_of = [&](int r) -> const uint8_t* {
+        return (batch && ctx.row_verdict) ? ctx.row_verdict[r] : nullptr;
+    };
     void* xq0 = chunk ? nullptr : w.xq;
     const GdpShape tgs = m_.tp_gdp_shape();
     const int64_t cc = tgs.conv_cols(), abw = (int64_t) tgs.heads * (1 + tgs.n);
@@ -1437,7 +1439,7 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         const int64_t P = br.gdp.in.rows;
         const bool is_v38 = verdict_any && (int) bi == m_.verdict().bi_38_gdp;
         const bool is_v39 = verdict_any && (int) bi == m_.verdict().bi_39_gdp;
-        const uint8_t* vmask = vmask_of(r);
+        const uint8_t* vmask = (is_v38 || is_v39) ? vmask_of(r) : nullptr;
         float* xa = r == 0 ? w.xa : tw[r]->xa;
         float* proj = r == 0 ? w.proj : tw[r]->proj;
         float* conv = r == 0 ? w.conv : tw[r]->conv;
