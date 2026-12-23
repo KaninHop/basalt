@@ -245,7 +245,8 @@ void warm_row_norm_kernels() {
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, rms_norm_rows_kernel);
     (void) cudaFuncGetAttributes(&fa, add_rms_norm_kernel);
-    (void) cudaFuncGetAttributes(&fa, hc_pre_rms_norm_kernel);
+    (void) cudaFuncGetAttributes(&fa, hc_pre_rms_norm_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, hc_pre_rms_norm_kernel<true>);
     (void) cudaFuncGetAttributes(&fa, layernorm_affine_rows_kernel);
     (void) cudaFuncGetAttributes(&fa, layernorm_rows_kernel);
     (void) cudaGetLastError();
