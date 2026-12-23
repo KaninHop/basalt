@@ -7,11 +7,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
+#include "bf16_split.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 
 #include <stdexcept>
@@ -189,7 +189,6 @@ __global__ void pack_lat_peer_shards_f32_kernel(const float4* __restrict__ src, 
         dst_peers[idx] = src[(int64_t) row * LT4 + (p + 1) * lth4 + c];
     }
 }
-
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
 template <bool Full>
@@ -544,10 +543,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 }
 
 template <int N, int Warps = kScanWarps>
-__global__ void __launch_bounds__(Warps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__(Warps * 32)
+gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
+                float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
@@ -688,11 +686,9 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
 }
 
 template <int N, int kScanBlkWarps>
-__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
-                                                                                   const float* __restrict__ ab,
-                                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32)
+gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
+                       const float* state, float* state_out, int rows, int heads, float* __restrict__ out) {
     constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;
     constexpr int RS = kGdpK * (1 + N) + kScanRec + N * kScanBlkRows;   // a staged row's floats
     constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
@@ -798,6 +794,8 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
+        // Order every consumer's shared reads before the producer refills this slot.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         mbar_arrive(empty + sl);
     }
 #pragma unroll
@@ -879,6 +877,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
+    check("bf16_split");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

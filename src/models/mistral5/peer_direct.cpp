@@ -1,6 +1,7 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -210,9 +211,8 @@ struct PeerDirect::Impl {
                 if (comp) {
                     exq_in = reinterpret_cast<const uint8_t*>(s.lat) + (size_t) l * rcap * q8_row_bytes;
                 } else {
-                    // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
-                    // rounds a few values of the row the other way): the rows are then bit for bit the host path's
-                    bk::quantize_q8_1_rows(s.lat + (size_t) l * rcap * LT, n, LT, s.exq, s.stream);
+                    // the main card's quantizer (native_quantize_q8_1 is built with fast math): match lead_fm=true
+                    bk::quantize_q8_1_rows(s.lat + (size_t) l * rcap * LT, n, LT, s.exq, s.stream, /*lead_fm=*/true);
                 }
                 bk::moe_plan(s.ids + (size_t) l * pcap, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
@@ -395,29 +395,9 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     p.card_to_side.assign(peers.size(), -1);
     for (size_t c = 0; c < peers.size(); ++c) {
         const int dev = peers[c]->device();
-        int a = 0, b = 0;
-        if (cudaDeviceCanAccessPeer(&a, p.main_dev, dev) != cudaSuccess || cudaDeviceCanAccessPeer(&b, dev, p.main_dev) != cudaSuccess ||
-            !a || !b) {
-            (void) cudaGetLastError();
+        if (!core::enable_peer_access_pair(p.main_dev, dev) || !core::enable_peer_access_pair(dev, p.main_dev)) {
             basalt::log::info("basalt mistral5", "peer exchange: card %d has no bidirectional P2P with card %d; using host doorbell for it",
                               dev, p.main_dev);
-            continue;
-        }
-        bool peer_ok = true;
-        const int ways[2][2] = {{p.main_dev, dev}, {dev, p.main_dev}};
-        for (const auto& way : ways) {
-            core::OnDevice on(way[0]);
-            const cudaError_t ce = cudaDeviceEnablePeerAccess(way[1], 0);
-            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
-                (void) cudaGetLastError();
-                peer_ok = false;
-                break;
-            }
-            (void) cudaGetLastError();
-        }
-        if (!peer_ok) {
-            basalt::log::info("basalt mistral5", "peer exchange: peer access refused between cards %d and %d; using host doorbell for card %d",
-                              p.main_dev, dev, dev);
             continue;
         }
         Impl::Side s;
@@ -449,20 +429,22 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         for (Impl::Side& s : p.sides) {
             s.layers.resize((size_t) p.n_moe);
             for (int l = 0; l < p.n_moe; ++l) s.layers[(size_t) l] = l;
-            // The batched copy in the probe cannot run on the legacy null stream.
-            bool link_ok = false;
-            {
-                core::OnDevice on(p.main_dev);
-                link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
-            }
-            if (link_ok) {
-                core::OnDevice on(s.dev);
-                link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
-            }
-            if (!link_ok) {
-                why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
-                return nullptr;
-            }
+        }
+    }
+    for (Impl::Side& s : p.sides) {
+        // The batched copy in the probe cannot run on the legacy null stream.
+        bool link_ok = false;
+        {
+            core::OnDevice on(p.main_dev);
+            link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
+        }
+        if (link_ok) {
+            core::OnDevice on(s.dev);
+            link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
+        }
+        if (!link_ok) {
+            why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
+            return nullptr;
         }
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
@@ -567,7 +549,6 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
 bool PeerDirect::owns_card(int card) const {
     return card >= 0 && (size_t) card < impl_->card_to_side.size() && impl_->card_to_side[(size_t) card] >= 0;
 }
-
 bool PeerDirect::set(int layer, int e, int card, const uint8_t* blob) {
     Impl& p = *impl_;
     if (layer < 0 || layer >= p.n_moe) return false;

@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 
@@ -20,6 +21,10 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.tp2()) {   // a tensor pair runs one slot: its windows are the session's own (decode_window)
+        err = "--gpu-mode tensor runs no batch windows";
+        return false;
+    }
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
@@ -61,7 +66,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
         batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
     }
-    key.push_back(any_head_ ? 1u : 0u);
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     key.push_back(batch_dwm_any_ ? (batch_dwm_all_ ? 1u : 2u) : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
@@ -282,6 +287,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
+    head_exact_ = true;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,

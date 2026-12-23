@@ -13,6 +13,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -56,7 +57,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
                 const cudaStream_t st = r == 0 ? stream_ : m_.tp_stream(r);
-                const MtpWeights& mt = m_.tp_mtp(r);
+                const MtpWeights& mt = m_.tp_mtp_weights(r);
                 TpWork* tw = r == 0 ? nullptr : (chunk ? &prompt_->tp_work(r) : &b.tp_solo[r]);
                 if (r >= 1) {
                     if (chunk) {
@@ -178,7 +179,7 @@ bool Session::history_flush(std::string& err) {
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
                 const cudaStream_t st = r == 0 ? stream_ : m_.tp_stream(r);
-                const MtpWeights& mr = m_.tp_mtp(r);
+                const MtpWeights& mr = m_.tp_mtp_weights(r);
                 TpWork* tw = r == 0 ? nullptr : &b.tp_batch[r];
                 if (r >= 1) {
                     cudaMemcpyAsync(tw->io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
@@ -294,7 +295,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
     const float eps = g_.rms_eps;
     BatchScratch& b = m_.batch();
     Work& w = solo ? ds_.w : b.w;
-    const MtpWeights& mt0 = m_.tp_mtp(0);
+    const MtpWeights& mt0 = m_.tp_mtp_weights(0);
     TpAllReduce* tp_ar = m_.tp_ar();
 
     TpRunCtx ctx;
@@ -330,7 +331,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
         vst[r] = st[r];
         upd_p[r] = tw[r]->upd;
         upd_cp[r] = tw[r]->upd;
-        sdsa_ov[r] = &m_.tp_mtp(r).sdsa;
+        sdsa_ov[r] = &m_.tp_mtp_weights(r).sdsa;
     }
 
     int32_t* io0 = solo ? ds_.io : b.dr.io;
@@ -346,7 +347,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
         const int32_t* pos_ov[TpAllReduce::kMaxRanks] = {};
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
-            const MtpWeights& mr = m_.tp_mtp(r);
+            const MtpWeights& mr = m_.tp_mtp_weights(r);
             int32_t* io_r = r == 0 ? io0 : b.tp_dr[r].io;
             pos_ov[r] = io_r + (size_t) j * S;
             const int32_t* tok_r = io_r + (size_t) (kMaxDrafts + j) * S;
@@ -379,7 +380,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
 
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
-            const MtpWeights& mr = m_.tp_mtp(r);
+            const MtpWeights& mr = m_.tp_mtp_weights(r);
             float* x_r = r == 0 ? x0 : b.tp_dr[r].x;
             float* xa_r = r == 0 ? w.xa : tw[r]->xa;
             void* xq_r = r == 0 ? w.xq : tw[r]->xq;
@@ -391,7 +392,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
 
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
-            const MtpWeights& mr = m_.tp_mtp(r);
+            const MtpWeights& mr = m_.tp_mtp_weights(r);
             float* x_r = r == 0 ? x0 : b.tp_dr[r].x;
             float* res_r = r == 0 ? res0 : b.tp_dr[r].res;
             float* xf_r = r == 0 ? w.xf : tw[r]->xf;
@@ -427,7 +428,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
                 if (r == 0)
                     bk::bf16_gemv_fp32_mmvf_multi(w.latn, g_.n_latent, mt0.moe.lat_up.w, dst, E, lth, E, rows, st[0]);
                 else
-                    bk::bf16_gemv_fp32_mmvf_multi(tw[r]->latn, lth, m_.tp_mtp(r).moe.lat_up.w, dst, E, lth, E, rows, st[r]);
+                    bk::bf16_gemv_fp32_mmvf_multi(tw[r]->latn, lth, m_.tp_mtp_weights(r).moe.lat_up.w, dst, E, lth, E, rows, st[r]);
                 extra_p[r] = dst;
             }
             cudaSetDevice(m_.device());
@@ -438,7 +439,7 @@ void Session::draft_rows_tp(int rows, int n, int64_t keys, bool solo) {
 
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
-            const MtpWeights& mr = m_.tp_mtp(r);
+            const MtpWeights& mr = m_.tp_mtp_weights(r);
             float* res_r = r == 0 ? res0 : b.tp_dr[r].res;
             float* upd_r = upd_p[r];
             float* hn_r = r == 0 ? w.hn : tw[r]->hn;
@@ -623,10 +624,11 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
+        const bool ring = j == 0 && m_.experts()->draft_ram_step0();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -634,7 +636,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        moe_finish(w, mt.moe, 1, ring, w.routed);
         bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
@@ -662,6 +664,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
@@ -671,7 +674,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
+    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0());
     try {
         const bk::PdlScope pdl(true, true);
         if (m_.tp_mtp_sharded()) {
@@ -696,6 +699,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             } else if (ds_.direct.insert(key).second) {
                 draft_chain(n, keys);
             } else {
+                bool stale_bucket = false;
+                for (const auto& kv : ds_.graphs)
+                    if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
                 core::CapturedGraph gr;
                 if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
                 draft_chain(n, keys);
@@ -713,6 +720,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};

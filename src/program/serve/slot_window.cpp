@@ -23,9 +23,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int64_t next_ckpt = (sl.pend_root > sl.p) ? sl.pend_root : sl.pend_check;
-        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), next_ckpt, s.max_window());
+        const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), next_ckpt, fold_rows);
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -39,7 +41,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
@@ -54,9 +56,17 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = 0;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
-            std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
+        const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+        const bool constrained = sl.guard && sl.guard->on();
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
+        const int extra = lone_round && greedy && !constrained
+            ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
+        const int rows = extra > lookup && extra <= available ? extra : lookup;
+        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
+        // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
+        if (rows > lookup && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -273,6 +283,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
+    // A short tail after a shared round cannot amortize a new solo graph.
+    sl.solo_windows = lone_round ? sl.solo_windows + 1 : 0;
     std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
@@ -574,6 +586,24 @@ void Runtime::end_slot(int b, const char* fin) {
         log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
     }
     const bool was_swapped = sl.swapped;
+    // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
+    // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
+    if (was_swapped && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+        basalt::core::SavedConversation image;
+        image.live.ids = std::move(sl.ids);
+        image.live.imgs = std::move(sl.imgs);
+        image.live.state_a.assign(sl.swap_state.begin(), sl.swap_state.end());
+        image.kv = std::move(sl.swap);
+        image.checkpoints = std::move(sl.checks);
+        image.cvec = sl.cvec;
+        const size_t bytes = image.bytes();
+        const size_t tokens = image.live.ids.size();
+        if (conversations->put(std::move(image), 0)) {
+            basalt::log::info("basalt serve", "conversation cache: the swapped conversation of %zu tokens went to RAM (%.0f MiB)",
+                              tokens, (double) bytes / 1048576.0);
+            report_conversations();
+        }
+    }
     sl.swapped = false;
     sl.swap.clear();
     sl.swap_state.clear();

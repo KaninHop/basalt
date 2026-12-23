@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -14,6 +15,7 @@
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -233,7 +235,7 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -387,22 +389,27 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             }
         } else if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (dwm_on_ ? 1 : 0) << 16) |
-                                 ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead) |
+                                 ((uint64_t) (dwm_on_ ? 1 : 0) << 63);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, -1, vhead);
             } else {
+                // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
+                bool stale_bucket = false;
+                for (const auto& kv : graphs_)
+                    if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }
@@ -411,10 +418,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
                     (void) cudaGetLastError();
                     err.clear();
-                    graphs_.clear();
+                    (void) cudaStreamSynchronize(stream_);
+                    evict_graphs();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     ok = true;
                 }
             }
@@ -426,6 +434,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     if (ok) ok = check(err);
     ex->issue_copies();
     ex->end_window(rows, stream_);
+    head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
@@ -593,12 +602,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     const int done = lead + n_panel;
                     if (done < n)
                         idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,
-                                   pos + r0 + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb, stream_);
+                                   pos + r0 + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb,
+                                   stream_);
                 } else {
-                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                               w.scores, kb, stream_);
+                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc,
+                               kb, w.scores, kb, stream_);
                 }
-                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - g0) * g_.top_k, w.top_scr, stream_);
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - g0) * g_.top_k, w.top_scr,
+                         stream_);
                 if (use_q8)
                     sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                      w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
@@ -747,6 +758,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, bool pre_quant
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
@@ -774,7 +786,8 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
+                   const std::function<void(size_t)>& progress) {
     if (m_.tp_size() > 1) {
         body_tp(w, rows, head, keys, window, only_block);
         return;
@@ -818,6 +831,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
+        if (progress) progress(bi);
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
@@ -910,7 +924,28 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (head > 0) mx8(w, m_.head(), hn + (size_t) (rows - head) * E, head, logits_);
+    if (head == 0) return;
+    const float* x = hn + (size_t) (rows - head) * E;
+    if (!vhead) {
+        mx8(w, m_.head(), x, head, logits_);
+        return;
+    }
+    bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
+                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (m_.tp2()) return ensure_full_logits_tp2(err);
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (win_rows_ < head_rows_) {
+        err = "the window's states are gone";
+        return false;
+    }
+    mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - head_rows_) * g_.n_embd, head_rows_, logits_);
+    head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (!head_exact_ && err.empty()) err = "the head failed";
+    return head_exact_;
 }
 
 void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch) {
