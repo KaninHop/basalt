@@ -42,6 +42,8 @@ class ChatRoutes:
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
+        if req.get("verdict") is True and max_new == 0:
+            max_new = 1
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
             tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
             req.get("parallel_tool_calls") is not False), tools)

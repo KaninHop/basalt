@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Token as LogprobToken
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
@@ -144,6 +145,8 @@ class ServiceRaw:
                                     break
                                 n += 1
                                 seg.append(t)
+                                if isinstance(t, LogprobToken) and t.lp is not None:
+                                    yield "logprobs", t
                                 piece = detok.push(t)
                                 if stops is not None:
                                     piece = stops.push(piece)
@@ -255,6 +258,40 @@ class ServiceRaw:
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
+
+    def run_verdict(self, ids: list[int], cancel, live=None) -> dict[int, float]:
+        """Run a single-token Verdict-Nano pass over raw token IDs and return `{token_id: raw_logprob}`."""
+        prev_path = getattr(self.request_ctx, "path", None)
+        prev_model = getattr(self.request_ctx, "model", None)
+        self.request_ctx.path = "/v1/verdict"
+        self.request_ctx.model = getattr(self, "verdict_alias", None) or self.model
+        sampling = {
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "top_k": 0,
+            "repetition_penalty": 1.0,
+            "frequency_penalty": 0.0,
+            "presence_penalty": 0.0,
+            "penalty_last_n": 0,
+            "verdict": True,
+            "derisked": False,
+            LOGPROBS_KEY: 7,
+        }
+        tok_obj = None
+        try:
+            for kind, x in self.run_raw(ids, 1, sampling, cancel, live=live):
+                if kind == "logprobs":
+                    tok_obj = x
+        finally:
+            self.request_ctx.path = prev_path
+            self.request_ctx.model = prev_model
+        if tok_obj is None or tok_obj.lp is None:
+            raise EngineError("the engine returned no logprobs for the verdict request")
+        pick_lp, alts = tok_obj.lp
+        out = {int(tid): float(lp) for tid, lp in alts}
+        out.setdefault(int(tok_obj), float(pick_lp))
+        return out
 
     def _note_text(self, n, piece, st, rate, par) -> None:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""

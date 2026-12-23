@@ -595,6 +595,7 @@ public:
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
         bool swapped = false;
+        bool verdict = false;
         std::vector<basalt::core::ConversationKv> swap;
         std::vector<uint8_t> swap_state;
     };

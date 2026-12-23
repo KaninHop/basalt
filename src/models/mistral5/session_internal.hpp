@@ -215,6 +215,13 @@ struct BatchScratch {
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     uint8_t* row_dwm[TpAllReduce::kMaxRanks] = {};   // device [kBatchCap]: 0=Base, 1=DWM active per row (mixed batches)
     uint8_t* row_dwm_h = nullptr;                    // pinned portable [kStage * kBatchCap]
+    // Verdict-Nano per-batch scratch (allocated in batch_init; < 11 MiB total on rank 0).
+    uint8_t* row_verdict[TpAllReduce::kMaxRanks] = {};
+    uint8_t* row_verdict_h = nullptr;                // pinned portable [kStage * kTpRowTableCap]
+    float* verdict_r37 = nullptr;                    // rank 0: [kBatchCap * 3 * E]
+    float* verdict_r38 = nullptr;                    // rank 0: [kBatchCap * 3 * E]
+    float* verdict_gn[TpAllReduce::kMaxRanks] = {};  // [kBatchCap * (out_cols / tp_size)]
+    float* verdict_tmp[TpAllReduce::kMaxRanks] = {}; // [kBatchCap * 64]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
@@ -305,6 +312,8 @@ public:
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
     void set_control_vector(bool on) override { dwm_on_ = on; }
+    void set_verdict(bool on) override { verdict_on_ = on; }
+    bool has_verdict() const override { return m_.verdict_loaded(); }
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -463,7 +472,7 @@ private:
               const std::function<void(size_t)>& progress = {});
     void body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, size_t bi = 0, bool verdict_any = false);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1);
     void sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, bool chunk, bool batch);
@@ -655,6 +664,8 @@ private:
     bool dwm_on_ = false;
     bool batch_dwm_any_ = false;
     bool batch_dwm_all_ = false;
+    bool verdict_on_ = false;
+    bool batch_verdict_any_ = false;
     bool ragged_prompt_ = false;
     int row_kv_stride_ = kBatchCap;
 };
@@ -669,6 +680,7 @@ struct TpRunCtx {
     cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
     TpSdsaWork* tp_sdsa = nullptr;
     uint8_t* const* row_dwm = nullptr;
+    uint8_t* const* row_verdict = nullptr;
     uint64_t* tp_merged_cand = nullptr;
     uint64_t* const* tp_cand_stage0 = nullptr;
     int32_t* const* tp_cand_cnt_stage0 = nullptr;
@@ -676,6 +688,7 @@ struct TpRunCtx {
     int row_kv_stride = kBatchCap;
     bool batch_dwm_any = false;
     bool batch_dwm_all = false;
+    bool batch_verdict_any = false;
     bool ragged_prompt = false;
     int scan_fork = -1;
 };

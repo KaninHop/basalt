@@ -200,7 +200,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     const int pb_rows = rt_.session().prefill_batch_rows();
     const bool batch_admit = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
-    if (pb_rows > 0 && batch_admit && to > at && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (req_verdict == 0 && pb_rows > 0 && batch_admit && to > at && next_block_ >= blocks_.size() && ppl == nullptr) {
         batch_first = true;
         defer_read = at;
         fold_p0 = at;
@@ -248,14 +248,14 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+    if (req_verdict == 0 && fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
         next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
         fold_p0 = at;
         at = to;
         return Flow::proceed;
     }
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
-    if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (req_verdict == 0 && fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         const bool can_fold_end = (to == n - 1 && to != prompt_end_at);
         if (batch && (can_fold_end || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
@@ -618,6 +618,7 @@ bool SessionRequest::yield_admission() {
 }
 
 Flow SessionRequest::complete_begin() {
+    rt_.session().set_verdict(false);
     if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
     using Host = basalt::core::DecodeHostTiming;
     const double w = (double) windows;

@@ -224,12 +224,15 @@ public:
         bool ok() const { return true; }
         SessionRequest& q_;
     };
-    Flow decode_begin() { return Flow::proceed; }
+    Flow decode_begin() {
+        rt_.session().set_verdict(req_verdict != 0);
+        return Flow::proceed;
+    }
     void seed_tiers() {}
     // session_request.cpp
     void decode_state_begin();
     void decode_stats_begin();
-    int max_window() const { return rt_.session().max_window(); }
+    int max_window() const { return req_verdict != 0 ? 1 : rt_.session().max_window(); }
     int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
@@ -370,6 +373,14 @@ private:
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;
+    bool restore_begin() override {
+        if (req_verdict != 0 && !rt_.session().has_verdict()) {
+            runtime_.err = "verdict adapter not loaded (start with --verdict-adapter FILE)";
+            return false;
+        }
+        rt_.session().set_verdict(false);
+        return true;
+    }
     Flow make_room() override;
     bool release_room() override;
     void set_cvec() override { rt_.session().set_control_vector(want_cvec); }

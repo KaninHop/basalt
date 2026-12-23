@@ -406,6 +406,9 @@ BatchScratch::~BatchScratch() {
         if (tp_gseg[r]) cudaFree(tp_gseg[r]);
         if (tp_logits[r]) cudaFree(tp_logits[r]);
         if (row_dwm[r]) cudaFree(row_dwm[r]);
+        if (row_verdict[r]) cudaFree(row_verdict[r]);
+        if (verdict_gn[r]) cudaFree(verdict_gn[r]);
+        if (verdict_tmp[r]) cudaFree(verdict_tmp[r]);
         if (tp_gseg_h[r]) cudaFreeHost(tp_gseg_h[r]);
         if (tp_row_kv_h[r]) cudaFreeHost(tp_row_kv_h[r]);
         for (void* p : tp_sdsa[r].bufs) cudaFree(p);
@@ -417,6 +420,9 @@ BatchScratch::~BatchScratch() {
         tp_gseg[r] = nullptr;
         tp_logits[r] = nullptr;
         row_dwm[r] = nullptr;
+        row_verdict[r] = nullptr;
+        verdict_gn[r] = nullptr;
+        verdict_tmp[r] = nullptr;
         tp_gseg_h[r] = nullptr;
         tp_row_kv_h[r] = nullptr;
     }
@@ -450,6 +456,12 @@ BatchScratch::~BatchScratch() {
     if (picks_h) cudaFreeHost(picks_h);
     if (row_dwm[0]) cudaFree(row_dwm[0]);
     if (row_dwm_h) cudaFreeHost(row_dwm_h);
+    if (row_verdict[0]) cudaFree(row_verdict[0]);
+    if (row_verdict_h) cudaFreeHost(row_verdict_h);
+    if (verdict_r37) cudaFree(verdict_r37);
+    if (verdict_r38) cudaFree(verdict_r38);
+    if (verdict_gn[0]) cudaFree(verdict_gn[0]);
+    if (verdict_tmp[0]) cudaFree(verdict_tmp[0]);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp,
@@ -600,14 +612,30 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot allocate the batch DWM row mask";
         return false;
     }
+    const size_t v_r_bytes = (size_t) kBatchCap * 3 * (size_t) g.n_embd * sizeof(float);
+    const size_t v_gn_bytes = (size_t) kBatchCap * (size_t) (g.gdp.out_cols() / tp_size) * sizeof(float);
+    const size_t v_tmp_bytes = (size_t) kBatchCap * 64u * sizeof(float);
+    if (cudaMalloc(&b.row_verdict[0], (size_t) kTpRowTableCap) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_verdict_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess ||
+        cudaMalloc(&b.verdict_r37, v_r_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_r38, v_r_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_gn[0], v_gn_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_tmp[0], v_tmp_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot allocate the Verdict-Nano scratch";
+        return false;
+    }
     if (tp_size > 1) {
         const int prev = b.tp_dev[0];
         for (int r = 1; r < tp_size; ++r) {
             cudaSetDevice(b.tp_dev[r]);
-            if (cudaMalloc(&b.row_dwm[r], (size_t) kTpRowTableCap) != cudaSuccess) {
+            if (cudaMalloc(&b.row_dwm[r], (size_t) kTpRowTableCap) != cudaSuccess ||
+                cudaMalloc(&b.row_verdict[r], (size_t) kTpRowTableCap) != cudaSuccess ||
+                cudaMalloc(&b.verdict_gn[r], v_gn_bytes) != cudaSuccess ||
+                cudaMalloc(&b.verdict_tmp[r], v_tmp_bytes) != cudaSuccess) {
                 cudaGetLastError();
                 cudaSetDevice(prev);
-                err = "cannot allocate the batch DWM row mask on GPU " + std::to_string(b.tp_dev[r]);
+                err = "cannot allocate the batch DWM/Verdict scratch on GPU " + std::to_string(b.tp_dev[r]);
                 return false;
             }
         }

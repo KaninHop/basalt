@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -39,7 +40,7 @@ from serve.api.openapi import docs_page, spec as openapi_spec
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
-    "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+    "/v1/verdict", "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -629,6 +630,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             try:
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
                 req = json.loads(self._body(body_limit) or b"{}")
+                if path == "/v1/verdict":
+                    if not isinstance(req, (dict, list)):
+                        raise ValueError("send a JSON object or array")
+                    return self._verdict(req)
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/api/salty/propose", "/api/salty/save"):
@@ -798,12 +803,21 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
                 dwm_alias = getattr(self.svc, "dwm_alias", None)
-                if dwm_alias and requested == dwm_alias:
+                verdict_alias = getattr(self.svc, "verdict_alias", None)
+                if verdict_alias and requested == verdict_alias:
+                    self.svc.request_ctx.model = verdict_alias
+                    req["verdict"] = True
+                    req["derisked"] = False
+                elif dwm_alias and requested == dwm_alias:
                     self.svc.request_ctx.model = dwm_alias
                     if "derisked" not in req and "experimental_speed_projection" not in req:
                         req["derisked"] = True
                 else:
                     self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
+                if req.get("verdict") is True:
+                    if not getattr(self.svc, "verdict_adapter", ""):
+                        raise ValueError("verdict: start the server with --verdict-adapter FILE")
+                    req["derisked"] = False
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     if path == "/v1/responses":
@@ -874,6 +888,44 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 pass
             finally:
                 self._end_request()
+
+        def _verdict(self, payload):
+            """POST /v1/verdict: Verdict-Nano single-pass calibrated decision scoring (single dict or array batch)."""
+            from serve.verdict import calibrate, encode_verdict_ids, parse_verdict_items
+
+            requested = payload.get("model") if isinstance(payload, dict) else None
+            if requested is not None:
+                router.await_model(requested)
+                self.svc = router.service_for(requested)
+                if self.svc is None:
+                    self._unknown_model("/v1/verdict", requested)
+                    return
+            else:
+                self.svc = next((s for s in router.services if getattr(s, "verdict_adapter", "")), router.shown())
+            if not getattr(self.svc, "verdict_adapter", ""):
+                raise ValueError("verdict: start the server with --verdict-adapter FILE")
+            items, is_batch = parse_verdict_items(payload)
+            self._open_live("verdict-" + uuid.uuid4().hex[:24], payload if isinstance(payload, dict) else {})
+            self._take_turn(False)
+            self.svc.load()
+            encoded = [(item, *encode_verdict_ids(self.svc.tok, item)) for item in items]
+            cancel = self._client_cancel()
+            max_workers = min(len(encoded), max(1, int(getattr(self.svc.engine, "batch", 1) or 1)))
+            if len(encoded) == 1 or max_workers == 1:
+                results = []
+                for item, ids, names, _ in encoded:
+                    lps = self.svc.run_verdict(ids, cancel, live=self.live)
+                    cal = calibrate(names, item["kind"], lps)
+                    results.append({"id": item["id"], **cal})
+            else:
+                def run_one(entry):
+                    item, ids, names, _ = entry
+                    lps = self.svc.run_verdict(ids, cancel, live=self.live)
+                    cal = calibrate(names, item["kind"], lps)
+                    return {"id": item["id"], **cal}
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    results = list(pool.map(run_one, encoded))
+            self._json(200, results if is_batch else results[0])
 
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:

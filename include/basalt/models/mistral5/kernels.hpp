@@ -80,6 +80,21 @@ void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// `v1` and `v2` (if non-null) are orthonormal unit vectors of length `width` (a multiple of 4).
 void dwm_project_rows(float* y, int rows, int width, const float* v1, const float* v2, float alpha,
                       const uint8_t* row_mask, void* stream);
+
+// ---- Verdict-Nano adapter kernels (FP32, optional per-row mask) -------------------------------------------------------
+
+/// Unweighted per-stream RMSNorm over `[rows][kStreams][E]`, writing `[rows][kStreams * E]` to `out_3E`.
+void verdict_rms_streams(const float* streams, int rows, int E, float eps, float* out_3E, const uint8_t* mask,
+                         void* stream);
+/// `tmp[r][k] = (accum ? tmp[r][k] : 0) + dot(A[k], x[r])` for `k in [0, rank)`.
+void verdict_lora_a(const float* x, const float* A, int rows, int in_dim, int rank, float* tmp, bool accum,
+                    const uint8_t* mask, void* stream);
+/// `y[r * ld_y + j] += scale * dot(B[j], tmp[r])` for `j in [0, out_dim)`.
+void verdict_lora_b_add(const float* tmp, const float* B, int rows, int out_dim, int rank, float scale, float* y,
+                        int64_t ld_y, const uint8_t* mask, void* stream);
+/// Masks every logit in active rows to -1e30f, then writes `dot(head[i], hn[r])` to `logits[r * V + letters[i]]`.
+void verdict_head_replace(const float* hn, const float* head, const int32_t* letters, int n_letters, int rows, int E,
+                          int V, float* logits, const uint8_t* mask, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

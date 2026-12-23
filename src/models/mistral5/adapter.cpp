@@ -85,6 +85,10 @@ public:
             dwm_bank_file() = value.text;
             return true;
         }
+        if (row.id == model::Flag::verdict_adapter) {
+            verdict_adapter_file() = value.text;
+            return true;
+        }
         if (row.id == model::Flag::diag_tensor_link) {
             tensor_link_mode() = value.text;
             return true;

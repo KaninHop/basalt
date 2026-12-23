@@ -54,7 +54,7 @@ Flow Request::complete() {
         // (the checkpoints taken while reading it are still good)
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
-        runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        runtime_.live_ok = runtime_.o.prompt_cache > 0 && (req_verdict == 0 || batch_first);
     }
     runtime_.ckd_finish();
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
@@ -162,6 +162,8 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.verdict = (req_verdict != 0);
+            if (sl.verdict) sl.n_dr = 0;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;

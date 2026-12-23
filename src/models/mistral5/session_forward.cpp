@@ -16,6 +16,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
+#include "models/mistral5/verdict.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -249,7 +250,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             const int E = g_.n_embd;
             const int slot = (int) ((stage_n_ - 1) % kStage);
             const int32_t* io_src = io_h_ + (size_t) slot * 2 * kRows;
-            if (!embeds && tp_graph_enabled()) {
+            if (!embeds && !verdict_on_ && tp_graph_enabled()) {
                 const auto launch_tp_solo = [&](bool graph_wrap) {
                     void* vst[TpAllReduce::kMaxRanks] = {stream_};
                     for (int r = 1; r < N; ++r) vst[r] = m_.tp_stream(r);
@@ -387,8 +388,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 }
                 body_tp(w_, rows, head, keys, true);
             }
-        } else if (embeds) {
-            replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+        } else if (embeds || verdict_on_) {
+            if (embeds) replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            else embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead) |
@@ -477,12 +479,15 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, size_t bi, bool verdict_any) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     const bool batch = !segs_.empty();
+    const bool is_v38 = verdict_any && (int) bi == m_.verdict().bi_38_gdp;
+    const bool is_v39 = verdict_any && (int) bi == m_.verdict().bi_39_gdp;
+    const uint8_t* vmask = batch ? m_.batch().row_verdict[0] : nullptr;
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
@@ -490,6 +495,14 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+        if (is_v38 || is_v39) {
+            const VerdictRankWeights& vr = m_.verdict().rank[0];
+            BatchScratch& bs = m_.batch();
+            verdict_lora_a(w.xa, is_v38 ? vr.qkv38_a : vr.qkv39_a, rows, E, kVerdictRank, bs.verdict_tmp[0], false,
+                           vmask, stream_);
+            verdict_lora_b_add(bs.verdict_tmp[0], is_v38 ? vr.qkv38_b : vr.qkv39_b, rows, (int) P, kVerdictRank,
+                               kVerdictMult, w.proj, P, vmask, stream_);
+        }
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
     float* st = gs_ + (size_t) b.state * sf;
@@ -522,9 +535,23 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.conv, cc, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s,
+                  (is_v38 || is_v39) ? m_.batch().verdict_gn[0] : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    if (is_v38 || is_v39) {
+        const VerdictRankWeights& vr = m_.verdict().rank[0];
+        BatchScratch& bs = m_.batch();
+        const int oh = (int) s.out_cols();
+        verdict_lora_a(bs.verdict_gn[0], is_v38 ? vr.o38_a : vr.o39_a, rows, oh, kVerdictRank, bs.verdict_tmp[0], false,
+                       vmask, stream_);
+        if (is_v38) {
+            verdict_lora_a(bs.verdict_r38, vr.o38_a_skip, rows, 3 * E, kVerdictRank, bs.verdict_tmp[0], true, vmask,
+                           stream_);
+        }
+        verdict_lora_b_add(bs.verdict_tmp[0], is_v38 ? vr.o38_b : vr.o39_b, rows, E, kVerdictRank, kVerdictMult, w.upd,
+                           E, vmask, stream_);
+    }
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -798,6 +825,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     scan_fork_ = -1;   // none pending from a body that stopped early
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !prompt_rows(rows);
+    const bool verdict_any = fork && m_.verdict_loaded() && (!segs_.empty() ? batch_verdict_any_ : verdict_on_);
+    const uint8_t* vmask0 = !segs_.empty() ? m_.batch().row_verdict[0] : nullptr;
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -834,7 +863,26 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (progress) progress(bi);
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
-            ffn(b, b.up, b.down);
+            const bool is_vm38 = verdict_any && (int) bi == m_.verdict().bi_38_mlp;
+            const bool is_vm39 = verdict_any && (int) bi == m_.verdict().bi_39_mlp;
+            if (is_vm38 || is_vm39) {
+                const VerdictRankWeights& vr = m_.verdict().rank[0];
+                BatchScratch& bs = m_.batch();
+                step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+                bk::native_mxfp8_mmvq(b.up.w, xq, w.ffh, (int) b.up.K, (int) b.up.rows, rows, stream_);
+                verdict_lora_a(w.xf, is_vm38 ? vr.up38_a : vr.up39_a, rows, E, kVerdictRank, bs.verdict_tmp[0], false,
+                               vmask0, stream_);
+                verdict_lora_b_add(bs.verdict_tmp[0], is_vm38 ? vr.up38_b : vr.up39_b, rows, (int) b.up.rows,
+                                   kVerdictRank, kVerdictMult, w.ffh, b.up.rows, vmask0, stream_);
+                relu2_q8_1(w.ffh, w.ffh, xq, (int64_t) rows * b.up.rows, g_.clamp, stream_);
+                bk::native_mxfp8_mmvq(b.down.w, xq, w.upd, (int) b.down.K, (int) b.down.rows, rows, stream_);
+                verdict_lora_a(w.ffh, is_vm38 ? vr.down38_a : vr.down39_a, rows, (int) b.up.rows, kVerdictRank,
+                               bs.verdict_tmp[0], false, vmask0, stream_);
+                verdict_lora_b_add(bs.verdict_tmp[0], is_vm38 ? vr.down38_b : vr.down39_b, rows, E, kVerdictRank,
+                                   kVerdictMult, w.upd, E, vmask0, stream_);
+            } else {
+                ffn(b, b.up, b.down);
+            }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
@@ -860,6 +908,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+            if (verdict_any && (int) bi == m_.verdict().bi_37) {
+                verdict_rms_streams(w.streams, rows, E, 1e-5f, m_.batch().verdict_r37, vmask0, stream_);
+            }
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
                 // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
@@ -886,8 +937,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
         } else {
             step(attn, {}, 1);
+            if (verdict_any && (int) bi == m_.verdict().bi_38_gdp) {
+                verdict_rms_streams(w.streams, rows, E, 1e-5f, m_.batch().verdict_r38, vmask0, stream_);
+            }
         }
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
+        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr, bi, verdict_any);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         if (m_.dwm_loaded()) {
             const DwmBlock& dw = m_.dwm_block(bi);
@@ -897,6 +951,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
+        if (verdict_any && (int) bi == m_.verdict().bi_37) {
+            const VerdictRankWeights& vr = m_.verdict().rank[0];
+            BatchScratch& bs = m_.batch();
+            verdict_lora_a(bs.verdict_r37, vr.shared37_a, rows, 3 * E, kVerdictRank, bs.verdict_tmp[0], false, vmask0,
+                           stream_);
+            verdict_lora_b_add(bs.verdict_tmp[0], vr.shared37_b, rows, E, kVerdictRank, kVerdictMult, w.upd, E, vmask0,
+                               stream_);
+        }
         if (m_.dwm_loaded()) {
             const DwmBlock& dw = m_.dwm_block(bi);
             apply_dwm(w.upd, dw, dw.sh_alpha, false);
@@ -921,13 +983,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-        if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+        if (head > 0) {
+            mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+            if (verdict_any) {
+                const VerdictRankWeights& vr = m_.verdict().rank[0];
+                verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
+                                     m_.batch().logits, vmask0, stream_);
+            }
+        }
         return;
     }
     if (head == 0) return;
     const float* x = hn + (size_t) (rows - head) * E;
     if (!vhead) {
         mx8(w, m_.head(), x, head, logits_);
+        if (verdict_any) {
+            const VerdictRankWeights& vr = m_.verdict().rank[0];
+            verdict_head_replace(x, vr.head, vr.letters, kVerdictLetters, head, E, g_.n_vocab, logits_, nullptr,
+                                 stream_);
+        }
         return;
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
@@ -961,6 +1035,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
     ctx.join_ev = join_ev_;
     ctx.tp_sdsa = bs.tp_sdsa;
     ctx.row_dwm = bs.row_dwm;
+    ctx.row_verdict = bs.row_verdict;
     ctx.tp_merged_cand = bs.tp_merged_cand;
     ctx.tp_cand_stage0 = bs.tp_cand_stage0;
     ctx.tp_cand_cnt_stage0 = bs.tp_cand_cnt_stage0;
@@ -968,6 +1043,7 @@ void Session::sdsa_tp(Work& w, int bi, int sdsa_state, int rows, int64_t keys, b
     ctx.row_kv_stride = row_kv_stride_;
     ctx.batch_dwm_any = batch_dwm_any_;
     ctx.batch_dwm_all = batch_dwm_all_;
+    ctx.batch_verdict_any = batch_verdict_any_;
     ctx.ragged_prompt = ragged_prompt_;
     ctx.scan_fork = scan_fork_;
     sdsa_tp_ctx(ctx, w, bi, sdsa_state, rows, keys, chunk, batch);
@@ -1251,6 +1327,7 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
     ctx.join_ev = join_ev_;
     ctx.tp_sdsa = bs.tp_sdsa;
     ctx.row_dwm = bs.row_dwm;
+    ctx.row_verdict = bs.row_verdict;
     ctx.tp_merged_cand = bs.tp_merged_cand;
     ctx.tp_cand_stage0 = bs.tp_cand_stage0;
     ctx.tp_cand_cnt_stage0 = bs.tp_cand_cnt_stage0;
@@ -1258,6 +1335,7 @@ void Session::body_tp(Work& w, int rows, int head, int64_t keys, bool window, in
     ctx.row_kv_stride = row_kv_stride_;
     ctx.batch_dwm_any = batch_dwm_any_;
     ctx.batch_dwm_all = batch_dwm_all_;
+    ctx.batch_verdict_any = batch_verdict_any_;
     ctx.ragged_prompt = ragged_prompt_;
     ctx.scan_fork = scan_fork_;
     body_tp_ctx(ctx, w, rows, head, keys, window, only_block);
@@ -1276,6 +1354,8 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
     const bool chunk = ctx.ragged_prompt || (rows > kRows && segs.empty());
     const bool batch = !segs.empty();
     const bool fork = !chunk;
+    const bool verdict_any = fork && m_.verdict_loaded() && (batch ? ctx.batch_verdict_any : verdict_on_);
+    const auto vmask_of = [&](int r) -> const uint8_t* { return batch ? ctx.row_verdict[r] : nullptr; };
     void* xq0 = chunk ? nullptr : w.xq;
     const GdpShape tgs = m_.tp_gdp_shape();
     const int64_t cc = tgs.conv_cols(), abw = (int64_t) tgs.heads * (1 + tgs.n);
@@ -1353,8 +1433,11 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             bk::native_mxfp8_mmvq(down.w, t.xq, y, (int) down.K, (int) down.rows, rows, st[r]);
         }
     };
-    const auto run_tp_gdp = [&](int r, const BlockWeights& br) {
+    const auto run_tp_gdp = [&](int r, const BlockWeights& br, size_t bi) {
         const int64_t P = br.gdp.in.rows;
+        const bool is_v38 = verdict_any && (int) bi == m_.verdict().bi_38_gdp;
+        const bool is_v39 = verdict_any && (int) bi == m_.verdict().bi_39_gdp;
+        const uint8_t* vmask = vmask_of(r);
         float* xa = r == 0 ? w.xa : tw[r]->xa;
         float* proj = r == 0 ? w.proj : tw[r]->proj;
         float* conv = r == 0 ? w.conv : tw[r]->conv;
@@ -1373,6 +1456,13 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         } else {
             void* xq = r == 0 ? w.xq : tw[r]->xq;
             bk::native_mxfp8_mmvq(br.gdp.in.w, xq, proj, (int) br.gdp.in.K, (int) br.gdp.in.rows, rows, st[r]);
+            if (is_v38 || is_v39) {
+                const VerdictRankWeights& vr = m_.verdict().rank[r];
+                verdict_lora_a(xa, is_v38 ? vr.qkv38_a : vr.qkv39_a, rows, E, kVerdictRank, bs.verdict_tmp[r], false,
+                               vmask, st[r]);
+                verdict_lora_b_add(bs.verdict_tmp[r], is_v38 ? vr.qkv38_b : vr.qkv39_b, rows, (int) P, kVerdictRank,
+                                   kVerdictMult, proj, P, vmask, st[r]);
+            }
             bk::bf16_gemv_fp32_mmvf_multi(xa, E, br.gdp.ab.w, ab, lab, E, abw, rows, st[r]);
         }
         float* gst = (r == 0 ? gs_ : tp_gs_[r]) + (size_t) br.state * sf;
@@ -1421,7 +1511,8 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         }
         void* gn_codes = chunk ? (r == 0 ? prompt->input_planes() : prompt->tp_input_planes(r))
                                : (r == 0 ? w.xq : tw[r]->xq);
-        gdp_gate_norm(go, proj + cc, P, br.gdp.norm, eps, rows, tgs, nullptr, gn_codes,
+        gdp_gate_norm(go, proj + cc, P, br.gdp.norm, eps, rows, tgs,
+                      (is_v38 || is_v39) ? bs.verdict_gn[r] : nullptr, gn_codes,
                       chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, st[r]);
         if (chunk) {
             if (r == 0) prompt->mx8(br.gdp.out, nullptr, rows, upd, st[0]);
@@ -1429,6 +1520,18 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         } else {
             bk::native_mxfp8_mmvq(br.gdp.out.w, r == 0 ? w.xq : tw[r]->xq, upd, (int) br.gdp.out.K, (int) br.gdp.out.rows, rows,
                                   st[r]);
+            if (is_v38 || is_v39) {
+                const VerdictRankWeights& vr = m_.verdict().rank[r];
+                const int oh = (int) tgs.out_cols();
+                verdict_lora_a(bs.verdict_gn[r], is_v38 ? vr.o38_a : vr.o39_a, rows, oh, kVerdictRank,
+                               bs.verdict_tmp[r], false, vmask, st[r]);
+                if (is_v38 && r == 0) {
+                    verdict_lora_a(bs.verdict_r38, vr.o38_a_skip, rows, 3 * E, kVerdictRank, bs.verdict_tmp[0], true,
+                                   vmask, st[0]);
+                }
+                verdict_lora_b_add(bs.verdict_tmp[r], is_v38 ? vr.o38_b : vr.o39_b, rows, E, kVerdictRank, kVerdictMult,
+                                   upd, E, vmask, st[r]);
+            }
         }
     };
 
@@ -1456,11 +1559,31 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         const BlockWeights& b0 = blocks0[bi];
         if (b0.b.kind == Kind::Mlp) {
             const size_t p_mlp = prof ? g_tp_prof.mark_start() : 0;
+            const bool is_vm38 = verdict_any && (int) bi == m_.verdict().bi_38_mlp;
+            const bool is_vm39 = verdict_any && (int) bi == m_.verdict().bi_39_mlp;
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
                 const BlockWeights& br = m_.tp_blocks(r)[bi];
                 step_r(r, {br.ffn.read, br.ffn_norm, xf_of(r), xq_of(r)}, {}, 1);
-                if (r == 0) {
+                if (is_vm38 || is_vm39) {
+                    const VerdictRankWeights& vr = m_.verdict().rank[r];
+                    const uint8_t* vmask = vmask_of(r);
+                    void* xq_r = r == 0 ? w.xq : tw[r]->xq;
+                    float* xf_r = r == 0 ? w.xf : tw[r]->xf;
+                    float* ffh_r = r == 0 ? w.ffh : tw[r]->ffh;
+                    float* upd_r = upd_p[r];
+                    bk::native_mxfp8_mmvq(br.up.w, xq_r, ffh_r, (int) br.up.K, (int) br.up.rows, rows, st[r]);
+                    verdict_lora_a(xf_r, is_vm38 ? vr.up38_a : vr.up39_a, rows, E, kVerdictRank, bs.verdict_tmp[r],
+                                   false, vmask, st[r]);
+                    verdict_lora_b_add(bs.verdict_tmp[r], is_vm38 ? vr.up38_b : vr.up39_b, rows, (int) br.up.rows,
+                                       kVerdictRank, kVerdictMult, ffh_r, br.up.rows, vmask, st[r]);
+                    relu2_q8_1(ffh_r, ffh_r, xq_r, (int64_t) rows * br.up.rows, g_.clamp, st[r]);
+                    bk::native_mxfp8_mmvq(br.down.w, xq_r, upd_r, (int) br.down.K, (int) br.down.rows, rows, st[r]);
+                    verdict_lora_a(ffh_r, is_vm38 ? vr.down38_a : vr.down39_a, rows, (int) br.up.rows, kVerdictRank,
+                                   bs.verdict_tmp[r], false, vmask, st[r]);
+                    verdict_lora_b_add(bs.verdict_tmp[r], is_vm38 ? vr.down38_b : vr.down39_b, rows, E, kVerdictRank,
+                                       kVerdictMult, upd_r, E, vmask, st[r]);
+                } else if (r == 0) {
                     if (chunk) prompt->mlp(br.up, br.down, w.xf, rows, w.upd, st[0]);
                     else window_mlp(w, br.up, br.down, rows, xq0 != nullptr);
                 } else {
@@ -1483,6 +1606,9 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             if (b0.moe.layer >= 0) {
                 const size_t p_mr = prof ? g_tp_prof.mark_start() : 0;
                 step_r(0, {b0.moe.read, b0.moe.norm, w.xr, nullptr}, {b0.attn.read, b0.attn_norm, w.xa, xq0}, 2);
+                if (verdict_any && (int) bi == m_.verdict().bi_37) {
+                    verdict_rms_streams(w.streams, rows, E, 1e-5f, bs.verdict_r37, vmask_of(0), st[0]);
+                }
                 if (fork) {
                     const bool pre_q = moe_route(w, b0.moe, w.xr, rows, true);
                     cudaEventRecord(ctx.fork_ev, st[0]);
@@ -1510,12 +1636,15 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                     cudaSetDevice(m_.tp_dev(r));
                     const BlockWeights& br = m_.tp_blocks(r)[bi];
                     step_r(r, {br.attn.read, br.attn_norm, xa_of(r), xq_of(r)}, {}, 1);
+                    if (r == 0 && verdict_any && (int) bi == m_.verdict().bi_38_gdp) {
+                        verdict_rms_streams(w.streams, rows, E, 1e-5f, bs.verdict_r38, vmask_of(0), st[0]);
+                    }
                 }
             }
             const size_t p_gdp = prof ? g_tp_prof.mark_start() : 0;
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
-                run_tp_gdp(r, m_.tp_blocks(r)[bi]);
+                run_tp_gdp(r, m_.tp_blocks(r)[bi], bi);
             }
             if (prof) g_tp_prof.mark_end(kTpGdpComp, p_gdp);
             cudaSetDevice(m_.device());
@@ -1646,6 +1775,13 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             if (r == 0) {
                 if (chunk) prompt->mlp(br.moe.sh_up, br.moe.sh_down, w.xf, rows, w.upd, st[0]);
                 else window_mlp(w, br.moe.sh_up, br.moe.sh_down, rows, xq0 != nullptr);
+                if (verdict_any && (int) bi == m_.verdict().bi_37) {
+                    const VerdictRankWeights& vr = m_.verdict().rank[0];
+                    verdict_lora_a(bs.verdict_r37, vr.shared37_a, rows, 3 * E, kVerdictRank, bs.verdict_tmp[0], false,
+                                   vmask_of(0), st[0]);
+                    verdict_lora_b_add(bs.verdict_tmp[0], vr.shared37_b, rows, E, kVerdictRank, kVerdictMult, w.upd, E,
+                                       vmask_of(0), st[0]);
+                }
             } else {
                 run_tp_dense(r, br.moe.sh_up, br.moe.sh_down, tw[r]->xf, tw[r]->upd);
             }
@@ -1777,6 +1913,11 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             } else {
                 mx8(w, m_.head(), w.hn, rows, bs.logits);
             }
+            if (verdict_any) {
+                const VerdictRankWeights& vr = m_.verdict().rank[0];
+                verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab, bs.logits,
+                                     vmask_of(0), st[0]);
+            }
         }
         if (prof) {
             g_tp_prof.mark_end(kTpHead, p_hd);
@@ -1803,6 +1944,11 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
             tp_ar->gather_rows_2d(lg_cp, logits_, vst, head, g_.n_vocab / N);
         } else {
             mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+        }
+        if (verdict_any) {
+            const VerdictRankWeights& vr = m_.verdict().rank[0];
+            verdict_head_replace(w.hn + (size_t) (rows - head) * E, vr.head, vr.letters, kVerdictLetters, head, E,
+                                 g_.n_vocab, logits_, nullptr, st[0]);
         }
     }
     if (prof) {

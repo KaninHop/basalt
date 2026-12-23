@@ -54,6 +54,7 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    int req_verdict{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};

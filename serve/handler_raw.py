@@ -7,6 +7,7 @@ import uuid
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.logprobs import MAX_TOP as MAX_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of
 from serve.api.openai import checked_n, finish_reason
@@ -118,9 +119,24 @@ class RawRoutes:
             raise ValueError("suffix: a string")
         echo = bool(req.get("echo"))
         max_new = _checked_max_tokens(req, "max_tokens", "max_completion_tokens")   # 0/-1: the rest of the context
+        if req.get("verdict") is True and max_new == 0:
+            max_new = 1
         stop = req.get("stop")
         stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
         sampling = self._sampling_from_raw(req, kobold=False)
+        if req.get("verdict") is True:
+            sampling["verdict"] = True
+            sampling["derisked"] = False
+        elif isinstance(req.get("derisked"), bool):
+            sampling["derisked"] = req["derisked"]
+        raw_lp = req.get("logprobs")
+        if raw_lp is not None:
+            if isinstance(raw_lp, bool):
+                sampling[LOGPROBS_KEY] = 0 if raw_lp else None
+            elif isinstance(raw_lp, int) and 0 <= raw_lp <= MAX_LOGPROBS:
+                sampling[LOGPROBS_KEY] = raw_lp
+            else:
+                raise ValueError(f"logprobs: expected a boolean or integer from 0 to {MAX_LOGPROBS}")
         spec = self._request_grammar(req)
         if spec is not None:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
@@ -144,19 +160,41 @@ class RawRoutes:
 
         def pieces():
             text = []
+            lp_toks = []
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
                                             live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
+                if kind == "logprobs":
+                    lp_toks.append(x)
+                elif kind == "piece":
                     text.append(x)
                     yield x, None
                 elif kind == "ping":
                     yield None, None
                 elif kind == "done":
-                    yield None, (x, "".join(text))
+                    yield None, (x, "".join(text), lp_toks)
+
+        def build_logprobs(lp_toks):
+            if sampling.get(LOGPROBS_KEY) is None or not lp_toks:
+                return None
+            toks, tok_lps, top_lps, offsets = [], [], [], []
+            off = 0
+            for t in lp_toks:
+                raw = self.svc.tok.token_bytes(int(t)) if hasattr(self.svc.tok, "token_bytes") else self.svc.tok.decode([int(t)]).encode("utf-8")
+                s = raw.decode("utf-8", errors="replace")
+                toks.append(s)
+                tok_lps.append(t.lp[0])
+                offsets.append(off)
+                off += len(s)
+                alt_map = {}
+                for tid, lp in t.lp[1]:
+                    araw = self.svc.tok.token_bytes(int(tid)) if hasattr(self.svc.tok, "token_bytes") else self.svc.tok.decode([int(tid)]).encode("utf-8")
+                    alt_map[araw.decode("utf-8", errors="replace")] = lp
+                top_lps.append(alt_map)
+            return {"tokens": toks, "token_logprobs": tok_lps, "top_logprobs": top_lps, "text_offset": offsets}
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                    "model": self.svc.model,
+                    "model": getattr(self.svc.request_ctx, "model", None) or self.svc.model,
                     "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
 
         if not stream:
@@ -166,13 +204,17 @@ class RawRoutes:
                     text.append(piece)
                 elif done is not None:
                     tail = done
-            d, full = tail
+            d, full, lp_toks = tail
             stop_hit = d.get("stop_sequence")
             body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            choice = {"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
+                      "stop_reason": stop_hit}
+            lp_obj = build_logprobs(lp_toks)
+            if lp_obj is not None:
+                choice["logprobs"] = lp_obj
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
-                   "model": self.svc.model,
-                   "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
-                                "stop_reason": stop_hit}],
+                   "model": getattr(self.svc.request_ctx, "model", None) or self.svc.model,
+                   "choices": [choice],
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
@@ -186,9 +228,12 @@ class RawRoutes:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
                     head = ""
                 elif done is not None:
-                    d, full = done
+                    d, full, lp_toks = done
                     last = chunk(head + tail, finish=finish_reason(d["finish"]))
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
+                    lp_obj = build_logprobs(lp_toks)
+                    if lp_obj is not None:
+                        last["choices"][0]["logprobs"] = lp_obj
                     last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                      "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
                     self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")

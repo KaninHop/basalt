@@ -23,6 +23,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    s.set_verdict(sl.verdict && !w.reading);
     w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int64_t next_ckpt = (sl.pend_root > sl.p) ? sl.pend_root : sl.pend_check;
@@ -51,11 +52,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    if (sl.verdict) w.T = 1;
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    if (!sl.verdict && sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
@@ -321,7 +323,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.a = a;
     w.line = line;
     w.fin = fin;
-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    w.want = fin == nullptr && !sl.verdict && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
     // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
@@ -588,7 +590,7 @@ void Runtime::end_slot(int b, const char* fin) {
     const bool was_swapped = sl.swapped;
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
     // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
-    if (was_swapped && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+    if (was_swapped && !sl.verdict && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
         basalt::core::SavedConversation image;
         image.live.ids = std::move(sl.ids);
         image.live.imgs = std::move(sl.imgs);
@@ -604,12 +606,14 @@ void Runtime::end_slot(int b, const char* fin) {
             report_conversations();
         }
     }
+    slot_session(b).set_verdict(false);
     sl.swapped = false;
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && o.prompt_cache > 0;
+    sl.cached = !was_swapped && !sl.verdict && o.prompt_cache > 0;
+    sl.verdict = false;
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();

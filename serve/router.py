@@ -284,6 +284,9 @@ class Router(RouterStatus):
             alias = getattr(svc, "dwm_alias", None) if svc is not None else None
             if alias:
                 out.append({**row, "id": alias})
+            valias = getattr(svc, "verdict_alias", None) if svc is not None else None
+            if valias:
+                out.append({**row, "id": valias})
         return out
 
     def _row(self, svc) -> dict:

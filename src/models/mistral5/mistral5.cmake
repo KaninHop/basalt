@@ -4,7 +4,7 @@ add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/model
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu src/models/mistral5/kernels/peer_prefill.cu
   src/models/mistral5/kernels/tp_allreduce.cu
   src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
-  src/models/mistral5/kernels/gdp_scan_tc.cu)
+  src/models/mistral5/kernels/gdp_scan_tc.cu src/models/mistral5/kernels/verdict.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
@@ -15,7 +15,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/vision.cpp)
+  src/models/mistral5/vision.cpp src/models/mistral5/verdict.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels

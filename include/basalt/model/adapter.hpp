@@ -332,6 +332,10 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// Enable or disable the Verdict-Nano adapter for the next decoded token.
+    virtual void set_verdict(bool on) { (void) on; }
+    /// Whether this model loaded a Verdict-Nano adapter (`--verdict-adapter`).
+    virtual bool has_verdict() const { return false; }
     /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.
     virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }

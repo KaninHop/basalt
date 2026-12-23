@@ -303,10 +303,12 @@ class ServiceCore:
         self._literals = value
 
     def served_names(self) -> list[str]:
-        """The model names a request may use: the one /v1/models lists, any DWM virtual alias, and the model file's own name."""
+        """The model names a request may use: the one /v1/models lists, any DWM/Verdict virtual aliases, and the model file's own name."""
         names = [self.model]
         if getattr(self, "dwm_alias", None):
             names.append(self.dwm_alias)
+        if getattr(self, "verdict_alias", None):
+            names.append(self.verdict_alias)
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
@@ -346,6 +348,22 @@ class ServiceCore:
             self.sampling_defaults.setdefault("experimental_speed_projection", False)
         else:
             self.dwm_alias = None
+        verdict_adapter = getattr(engine, "verdict_adapter", "") or ""
+        if not verdict_adapter and isinstance(getattr(engine, "spawn", None), (tuple, list)) and len(engine.spawn) >= 2:
+            eargs = list(engine.spawn[1])
+            for i, tok in enumerate(eargs):
+                if tok == "--verdict-adapter" and i + 1 < len(eargs):
+                    verdict_adapter = eargs[i + 1]
+                    break
+                if tok.startswith("--verdict-adapter="):
+                    verdict_adapter = tok.split("=", 1)[1]
+                    break
+        self.verdict_adapter: str = verdict_adapter
+        verdict_env_alias = os.environ.get("BASALT_VERDICT_ALIAS", "").strip()
+        if verdict_adapter and verdict_env_alias.lower() != "none":
+            self.verdict_alias: str | None = verdict_env_alias or "Verdict-Nano"
+        else:
+            self.verdict_alias = None
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}

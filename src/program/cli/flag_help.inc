@@ -145,6 +145,7 @@
 "                       the converter's --draft-vocab takes them, in place of the pack's list (a\n"
 "                       drafter whose head scores the whole vocabulary refuses it)\n"
 "  --dwm-bank FILE      Mistral 5 DWM direction bank (.dwm) for dynamic output-space projection (per-request cvec=0|1)\n"
+"  --verdict-adapter FILE  Mistral 5 Verdict-Nano safetensors adapter (.safetensors) for per-request decision scoring (verdict=1)\n"
 "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
 "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
 "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"

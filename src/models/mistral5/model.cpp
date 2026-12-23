@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/verdict.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -1746,6 +1747,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::log::info("basalt mistral5", "TP=%d: preloaded CUDA kernels across %d devices", tp_size_, tp_size_);
     }
     if (!load_dwm_bank(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!load_verdict_adapter(err)) return {model::Status::Error, "mistral5: " + err};
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);

@@ -206,6 +206,8 @@ public:
                    ? dwm_vecs_[rank] + (size_t) idx * pack_.geo.n_embd
                    : nullptr;
     }
+    bool verdict_loaded() const;
+    const struct VerdictAdapter& verdict() const { return *verdict_; }
     int64_t tp_local_ctx() const { return tp_sdsa_sharded_ ? (ctx_ + tp_size_ - 1) / tp_size_ : ctx_; }
     core::SharedKvPool& tp_kv_pool(int r) const { return r == 0 ? kv_pool_[0] : tp_kv_pool_[r]; }
     const std::vector<BlockWeights>& tp_blocks(int r) const { return r == 0 ? blocks_[0] : tp_blocks_[r]; }
@@ -282,6 +284,7 @@ private:
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
     bool load_dwm_bank(std::string& err);
+    bool load_verdict_adapter(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
@@ -398,12 +401,15 @@ private:
     std::vector<DwmBlock> dwm_blocks_;
     float* dwm_vecs_[TpAllReduce::kMaxRanks] = {};
     int dwm_n_vecs_ = 0;
+    std::unique_ptr<struct VerdictAdapter> verdict_;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
 /// --dwm-bank FILE (compact DWM direction bank for dynamic output-space projection), set while the flags are read.
 std::string& dwm_bank_file();
+/// --verdict-adapter FILE (Verdict-Nano safetensors adapter), set while the flags are read.
+std::string& verdict_adapter_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.
