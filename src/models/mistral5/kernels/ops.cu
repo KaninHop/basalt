@@ -151,13 +151,6 @@ __global__ void __launch_bounds__(kThreads) dwm_project_rows_kernel(float* __res
         row4[i] = xv;
     }
 }
-__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
-        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
-    }
-}
-
 __global__ void pack_lat_shards_bf16_kernel(const float4* __restrict__ src, uint2* __restrict__ dst,
                                             int rows, int LT4, int lth4, int n_ranks) {
     const int64_t total4 = (int64_t) rows * LT4;
