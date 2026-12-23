@@ -99,12 +99,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
-__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
-    bk::pdl_wait();
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = a[i] + b[i];
-}
-
 __global__ void __launch_bounds__(kThreads) dwm_project_rows_kernel(float* __restrict__ y, int width4,
                                                                     const float* __restrict__ v1,
                                                                     const float* __restrict__ v2, float alpha,
@@ -857,12 +851,6 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     check("relu2");
 }
 
-void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    bk::launch_pdl(add_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
-    check("add");
-}
-
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
@@ -1123,7 +1111,6 @@ void warm_ops_kernels() {
     (void) cudaFuncGetAttributes(&fa, embed_streams_kernel);
     (void) cudaFuncGetAttributes(&fa, replicate_kernel);
     (void) cudaFuncGetAttributes(&fa, relu2_kernel);
-    (void) cudaFuncGetAttributes(&fa, add_kernel);
     (void) cudaFuncGetAttributes(&fa, dwm_project_rows_kernel);
     (void) cudaFuncGetAttributes(&fa, bf16_lo_kernel);
     (void) cudaFuncGetAttributes(&fa, pack_lat_shards_bf16_kernel);
