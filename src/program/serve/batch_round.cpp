@@ -507,6 +507,8 @@ bool Runtime::batch_round() {
         }
     }
     if (act.empty()) return true;
+    bool deduct_pp_burst = false;
+    if (!any_reading) pp_decode_budget_ms_ = 0.0;
     // Ragged multi-slot concurrent prefill phase (for models exposing prefill_batch_rows() > 0).
     if (any_reading) {
         const int pb_cap = slot_session(act[0]).prefill_batch_rows();
@@ -518,6 +520,7 @@ bool Runtime::batch_round() {
                 if (!bs[(size_t) b].pend.empty()) reading_slots.push_back(b);
                 else decoding_slots.push_back(b);
             }
+            if (decoding_slots.empty()) pp_decode_budget_ms_ = 0.0;
             std::vector<int> avail(reading_slots.size(), 0);
             int64_t total_avail = 0;
             for (size_t i = 0; i < reading_slots.size(); ++i) {
@@ -536,7 +539,28 @@ bool Runtime::batch_round() {
                 const char* e = std::getenv("MISTRAL5_RAGGED_DECODE_BUDGET");
                 return e && e[0] ? std::max(64, std::atoi(e)) : 0;
             }();
-            if (total_avail > ragged_min_rows) {
+            static const double pp_decode_ratio = [] {
+                const char* e = std::getenv("MISTRAL5_PP_DECODE_RATIO");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 0.50;
+            }();
+            static const double pp_decode_min_ms = [] {
+                const char* e = std::getenv("MISTRAL5_PP_DECODE_MIN_MS");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 25.0;
+            }();
+            static const double pp_decode_max_ms = [] {
+                const char* e = std::getenv("MISTRAL5_PP_DECODE_MAX_MS");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 100.0;
+            }();
+            static const int64_t ragged_long_ctx = [] {
+                const char* e = std::getenv("MISTRAL5_RAGGED_LONG_CTX");
+                return e && e[0] ? std::max<int64_t>(0, std::atoll(e)) : 131072;
+            }();
+            if (total_avail > ragged_min_rows && !decoding_slots.empty() && pp_decode_budget_ms_ > 0.0) {
+                // Time-sliced decode burst: strip reading slots so they do not fall through as forced decode rows.
+                act = std::move(decoding_slots);
+                any_reading = false;
+                deduct_pp_burst = true;
+            } else if (total_avail > ragged_min_rows) {
                 const int pb_lanes = std::max(1, slot_session(act[0]).prefill_batch_lanes());
                 const int need_lanes = (int) ((total_avail + pb_cap - 1) / pb_cap);
                 const int active_lanes = (decoding_slots.empty() && total_avail > pb_cap)
@@ -545,9 +569,10 @@ bool Runtime::batch_round() {
                 const size_t nr = reading_slots.size();
                 std::vector<int> alloc(nr, 0);
                 if (active_lanes == 1) {
-                    const int decode_budget = ragged_decode_budget_env > 0
-                                                  ? ragged_decode_budget_env
-                                                  : ((decoding_slots.size() == 1 && reading_slots.size() >= 2) ? 1024 : 512);
+                    int64_t max_read_pos = 0;
+                    for (int b : reading_slots) max_read_pos = std::max(max_read_pos, bs[(size_t) b].p);
+                    const int decode_budget =
+                        mixed_prefill_decode_budget(ragged_decode_budget_env, max_read_pos, ragged_long_ctx);
                     const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, decode_budget);
                     int rem = budget;
                     while (rem > 0) {
@@ -705,6 +730,20 @@ bool Runtime::batch_round() {
                             }
                         }
                         if (emitted_bpl) std::fflush(stdout);
+                        bool still_reading = false;
+                        for (int b : reading_slots)
+                            if (!bs[(size_t) b].pend.empty()) {
+                                still_reading = true;
+                                break;
+                            }
+                        if (!decoding_slots.empty() && still_reading) {
+                            pp_last_prefill_ms_ = batch_ms;
+                            pp_decode_budget_ms_ =
+                                mixed_decode_burst_ms(batch_ms, pp_decode_ratio, pp_decode_min_ms, pp_decode_max_ms);
+                            deduct_pp_burst = (pp_decode_budget_ms_ > 0.0);
+                        } else {
+                            pp_decode_budget_ms_ = 0.0;
+                        }
                         if (decoding_slots.empty()) return true;
                         act = std::move(decoding_slots);
                         any_reading = false;
@@ -713,6 +752,16 @@ bool Runtime::batch_round() {
             }
         }
     }
+    struct PpBurstDeduct {
+        double& budget;
+        bool active;
+        Clock::time_point t0;
+        ~PpBurstDeduct() {
+            if (!active) return;
+            const double spent_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            budget = std::max(0.0, budget - spent_ms);
+        }
+    } pp_burst_deduct{pp_decode_budget_ms_, deduct_pp_burst, Clock::now()};
     lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {
         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
@@ -1005,7 +1054,7 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (bandits && !any_reading) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

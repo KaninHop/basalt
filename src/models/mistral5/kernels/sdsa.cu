@@ -83,6 +83,7 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
                                int tp_rank = 0, int tp_mask = 0, int tp_shift = 0) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int32_t p = pos[r];
+    if (p < 0) return;
     if constexpr (SPLIT) {
         if ((p & tp_mask) != tp_rank) return;
     }
@@ -111,6 +112,7 @@ __device__ void kv_store_nvfp4_stage(const float* k, const float* v, int64_t ld,
                                      uint8_t* cache, int64_t cs, int tp_rank = 0, int tp_mask = 0, int tp_shift = 0) {
     const int r = blockIdx.x, d = threadIdx.x;
     const int32_t p = pos[r];
+    if (p < 0) return;
     if constexpr (SPLIT) {
         if ((p & tp_mask) != tp_rank) return;
     }
@@ -136,6 +138,7 @@ __device__ void kv_store_fp8k4v_stage(const float* __restrict__ k, const float* 
                                       int tp_rank = 0, int tp_mask = 0, int tp_shift = 0) {
     const int r = blockIdx.x, d = threadIdx.x;
     const int32_t p = pos[r];
+    if (p < 0) return;
     if constexpr (SPLIT) {
         if ((p & tp_mask) != tp_rank) return;
     }
@@ -191,6 +194,7 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (w == 0) {
         const int32_t p = pos[r];
+        if (p < 0) return;
         if constexpr (SPLIT) {
             if ((p & tp_mask) != tp_rank) return;
         }

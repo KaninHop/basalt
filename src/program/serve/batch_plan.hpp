@@ -570,4 +570,22 @@ inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<
     return {std::move(g[0]), std::move(g[1])};
 }
 
+/// Adaptive decode-burst duration (ms) earned after a mixed prefill_batch() chunk.
+/// Returns 0 when bursts are disabled (`ratio <= 0`) or `prefill_ms <= 0`.
+inline double mixed_decode_burst_ms(double prefill_ms, double ratio, double min_ms, double max_ms) {
+    if (ratio <= 0.0 || prefill_ms <= 0.0) return 0.0;
+    const double lo = std::max(0.0, min_ms);
+    const double hi = std::max(lo, max_ms);
+    return std::clamp(prefill_ms * ratio, lo, hi);
+}
+
+/// Prefill token budget for single-lane ragged prefill while decode slots are active.
+/// Explicit `env_budget > 0` wins; otherwise drops the old 1024-token jump for 1 decode + >=2 reading
+/// slots and halves 512 -> 256 once any reading slot reaches `long_ctx_thresh` positions.
+inline int mixed_prefill_decode_budget(int env_budget, int64_t max_read_pos, int64_t long_ctx_thresh) {
+    if (env_budget > 0) return env_budget;
+    if (long_ctx_thresh > 0 && max_read_pos >= long_ctx_thresh) return 256;
+    return 512;
+}
+
 }  // namespace basalt::program::serve

@@ -714,6 +714,36 @@ int run_batch_plan_test() {
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
     }
 
+    {
+        using basalt::program::serve::mixed_decode_burst_ms;
+        using basalt::program::serve::mixed_prefill_decode_budget;
+        check(mixed_decode_burst_ms(120.0, 0.0, 25.0, 100.0) == 0.0,
+              "mixed_decode_burst_ms: ratio 0 disables bursts");
+        check(mixed_decode_burst_ms(120.0, -0.5, 25.0, 100.0) == 0.0,
+              "mixed_decode_burst_ms: negative ratio disables bursts");
+        check(mixed_decode_burst_ms(0.0, 0.5, 25.0, 100.0) == 0.0 &&
+                  mixed_decode_burst_ms(-10.0, 0.5, 25.0, 100.0) == 0.0,
+              "mixed_decode_burst_ms: non-positive prefill_ms returns 0");
+        check(std::fabs(mixed_decode_burst_ms(120.0, 0.5, 25.0, 100.0) - 60.0) < 1e-9,
+              "mixed_decode_burst_ms: normal scaling returns prefill_ms * ratio");
+        check(std::fabs(mixed_decode_burst_ms(20.0, 0.5, 25.0, 100.0) - 25.0) < 1e-9,
+              "mixed_decode_burst_ms: clamps small values up to min_ms");
+        check(std::fabs(mixed_decode_burst_ms(300.0, 0.5, 25.0, 100.0) - 100.0) < 1e-9,
+              "mixed_decode_burst_ms: clamps large values down to max_ms");
+
+        check(mixed_prefill_decode_budget(768, 0, 131072) == 768 &&
+                  mixed_prefill_decode_budget(768, 200000, 131072) == 768,
+              "mixed_prefill_decode_budget: explicit env override wins regardless of context");
+        check(mixed_prefill_decode_budget(0, 0, 131072) == 512 &&
+                  mixed_prefill_decode_budget(0, 131071, 131072) == 512,
+              "mixed_prefill_decode_budget: returns 512 below long-context threshold");
+        check(mixed_prefill_decode_budget(0, 131072, 131072) == 256 &&
+                  mixed_prefill_decode_budget(0, 262144, 131072) == 256,
+              "mixed_prefill_decode_budget: halves to 256 at or above long-context threshold");
+        check(mixed_prefill_decode_budget(0, 200000, 0) == 512,
+              "mixed_prefill_decode_budget: threshold 0 keeps 512 at long context");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
