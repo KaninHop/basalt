@@ -390,8 +390,8 @@ private:
     std::vector<void*> tp_dev_bufs_[TpAllReduce::kMaxRanks];
     std::vector<BlockWeights> tp_blocks_[TpAllReduce::kMaxRanks];
     Mx8 tp_head_[TpAllReduce::kMaxRanks];
-    float* tp_readout_[TpAllReduce::kMaxRanks] = {};
-    float* tp_output_norm_[TpAllReduce::kMaxRanks] = {};
+    const float* tp_readout_[TpAllReduce::kMaxRanks] = {};
+    const float* tp_output_norm_[TpAllReduce::kMaxRanks] = {};
     cudaStream_t tp_streams_[TpAllReduce::kMaxRanks] = {};
     std::unique_ptr<TpAllReduce> tp_ar_;
     std::vector<std::unique_ptr<PrefillLane>> prefill_lanes_;

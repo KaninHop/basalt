@@ -1088,6 +1088,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
         cudaSetDevice(m_.device());
     } else if (n < win_rows_) {
+        const GdpShape& gs = g_.gdp;
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
     } else if (win_inplace_) {
         // The one-row window updated gs_ in place; gs_win_ was not written.

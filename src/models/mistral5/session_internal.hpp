@@ -388,7 +388,6 @@ public:
     model::Result prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
     int prefill_batch_rows() const override;
     int prefill_batch_lanes() const override;
-    int prompt_fold_window() const override { return max_window(); }
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override;

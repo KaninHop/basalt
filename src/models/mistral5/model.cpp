@@ -1150,7 +1150,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         });
     } else {
         for (size_t i = 0; i < g.blocks.size(); ++i) {
-            BlockWeights& w = blocks_[i];
+            BlockWeights& w = blocks_[0][i];
             w.b = g.blocks[i];
             const std::string b = "blk." + std::to_string(w.b.layer) + ".";
             auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
