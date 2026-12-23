@@ -37,7 +37,6 @@ void CUDART_CB report_live(void* arg) {
     const auto& tick = *static_cast<const LiveTick*>(arg);
     tick.callbacks->live(tick.rows);
 }
-}
 
 bool mixed_prefill_enabled() {
     static const bool on = [] {
