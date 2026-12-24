@@ -87,9 +87,13 @@ class EngineBatch:
             return n + len(extra)
 
         req_variant = self.request_variant(sampling)
+        admit_rem = size()
 
         def rem_size_locked() -> int:
             if not meet:
+                flight = held.get("flight")
+                if flight is not None and flight.born == self.gen and flight.available > 0:
+                    return max(1, size() - flight.available)
                 return size()
             return max(1, size() - self.reusable_prefix(meets(), size(), session, turns, req_variant))
 
@@ -219,11 +223,14 @@ class EngineBatch:
                         if solo_slot is None:
                             alone = False
                         else:
+                            admit_rem = rem_size_locked()
                             self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
                             self.slot_busy[solo_slot] = True
                             self.claim_slot(solo_slot, session, variant=req_variant)
                             reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
+                    if solo_slot is None:
+                        admit_rem = rem_size()
                     if solo_slot is not None:
                         head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
                             f"SGEN {solo_slot} {left}{gen_keys()}"
@@ -254,7 +261,7 @@ class EngineBatch:
                             yield t
                         if x is None:                       # heartbeat
                             if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(rem_size(), 2 if solo_slot is None else 1)):
+                                    self._shorter_waiting(admit_rem, 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -280,7 +287,7 @@ class EngineBatch:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
                         if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set(), variant=req_variant)
                             if solo_slot is not None:
                                 note(solo_slot)
                                 self.stamp_slot(stamps, solo_slot)
@@ -349,6 +356,7 @@ class EngineBatch:
                                                    if isinstance(self.admission, AdmissionQueue)
                                                    else self.admission.may_go(ticket, busy_sessions))
                                         if allowed:
+                                            admit_rem = cur_rem
                                             self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session, variant=req_variant)
@@ -390,7 +398,8 @@ class EngineBatch:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
-                            self._hold(slot, self._yielded[1])
+                            self._hold(slot, self._yielded[1], variant=req_variant)
+                            admit_rem = max(1, min(admit_rem, size() - int(self._yielded[1])))
                             note(slot)
                             self._yielded = None
                             yields += 1
@@ -443,7 +452,7 @@ class EngineBatch:
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
                             if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(rem_size())):
+                                    self._shorter_waiting(admit_rem)):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, token, idle=ask_yield, prompt_len=size()):
@@ -597,7 +606,7 @@ class EngineBatch:
                         self._bdone_last(f)
                         self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
                         # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
+                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set(), variant=req_variant)
                         note(slot)
                         self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
                         again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
@@ -656,7 +665,7 @@ class EngineBatch:
                 self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set(), variant=req_variant)
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -665,7 +674,7 @@ class EngineBatch:
                 if phase == "slot":
                     self._hold(slot, 0)
                     f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen, received=received)
+                                                     born=slot_gen, received=received, variant=req_variant)
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)

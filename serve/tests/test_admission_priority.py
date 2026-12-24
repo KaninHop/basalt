@@ -98,6 +98,26 @@ class AdmissionPriorityTest(unittest.TestCase):
         e._hold(3, 0)
         self.assertIsNone(e.slot_variant[3])
 
+        # _hold(slot, 0) followed by completion with variant= restores slot_variant
+        # so Base is never credited with Verdict's cached prefix tokens.
+        e.claim_slot(1, "sess_v", variant=verdict_var)
+        e._hold(1, 0)
+        self.assertIsNone(e.slot_variant[1])
+        e._hold(1, 4000, variant=verdict_var)
+        self.assertEqual(e.slot_variant[1], verdict_var)
+        self.assertEqual(e.reusable_prefix([0, 4000, 0, 0], 6000, "sess_v", variant=base_var), 0)
+        self.assertEqual(e.reusable_prefix([0, 4000, 0, 0], 6000, "sess_v", variant=e.request_variant({})), 0)
+        self.assertEqual(e.reusable_prefix([0, 4000, 0, 0], 6000, "sess_v", variant=verdict_var), 4000)
+
+        # Omitted derisked ({}) resolves to Base and is incompatible with Derisked.
+        self.assertFalse(e.variant_compatible(e.request_variant({}), derisked_var))
+        self.assertTrue(e.variant_compatible(e.request_variant({}), e.request_variant({"derisked": False})))
+        e.claim_slot(2, "sess_d", variant=derisked_var)
+        e._hold(2, 3000, variant=derisked_var)
+        e.slot_busy[2] = False
+        self.assertEqual(e.reusable_prefix([0, 0, 3000, 0], 6000, "sess_d", variant=e.request_variant({})), 0)
+        self.assertEqual(e.reusable_prefix([0, 0, 3000, 0], 6000, "sess_d", variant=derisked_var), 3000)
+
 
 if __name__ == "__main__":
     unittest.main()

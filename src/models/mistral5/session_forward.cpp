@@ -568,10 +568,34 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else if (w.prompt_rows(rows) && rows >= s.conv - 1) {
+        static const bool tc_on = [] {
+            const char* e = std::getenv("MISTRAL5_GDP_SCAN_TC");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        void* tc_scr = nullptr;
+        size_t tc_scr_bytes = 0;
+        if (tc_on && s.n == 3 && w.xa && w.go == w.xa) {
+            const size_t go_bytes =
+                (size_t) w.R * (size_t) std::max<int64_t>(s.out_cols(), (int64_t) g_.idx_heads * g_.idx_dim) * sizeof(float);
+            const uintptr_t xa0 = reinterpret_cast<uintptr_t>(w.xa);
+            const uintptr_t gap0 = (xa0 + go_bytes + 15u) & ~(uintptr_t) 15u;
+            const uintptr_t xa_end = xa0 + (size_t) w.R * (size_t) E * sizeof(float);
+            const uintptr_t ab0 = reinterpret_cast<uintptr_t>(ab);
+            const uintptr_t gap1 = (ab0 >= xa0 && ab0 < xa_end) ? ab0 : xa_end;
+            if (gap1 > gap0) {
+                tc_scr = reinterpret_cast<void*>(gap0);
+                tc_scr_bytes = (size_t) (gap1 - gap0);
+            }
+        }
+        if (tc_scr) {
+            if (scan_fork_ >= 0) experts_beside(w, rows);
+            gdp_scan_tc(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_scr_bytes, false);
+        } else {
+            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+            if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        }
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
@@ -612,10 +636,22 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                         bool keys_only, bool xq, int state) {
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
-    adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
+                          s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
+    const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
+    const int64_t k_off = mx_slice ? 0 : qd;
+    if (mx_slice) {
+        Mx8 kv = s.qkv;
+        kv.w += static_cast<size_t>(qd) * static_cast<size_t>(kv.K / 128) * 132u;
+        kv.rows = kv_rows;
+        mx8(w, kv, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
+    } else {
+        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -623,7 +659,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        const float* key = w.proj + (size_t) r0 * ld + k_off;
+        kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
         idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
@@ -632,7 +669,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     else {   // every segment's rows in one launch each, each row to its own session's cache (the batch's row tables)
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         const size_t li = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
-        kv_store_rows(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, m_.batch().row_kv + li, c0, stream_);
+        kv_store_rows(w.proj + k_off, w.proj + k_off + g_.head_dim, ld, pos, rows, m_.batch().row_kv + li, c0, stream_);
         idx_prepare_rows(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, m_.batch().row_ik + li, c0,
                          w.qf, w.qw, stream_);
     }
@@ -1718,31 +1755,69 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                          tgs, go, st[r]);
             }
         } else if (batch) {
+            static const bool tc_on = [] {
+                const char* e = std::getenv("MISTRAL5_GDP_SCAN_TC");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
             const int64_t oc = tgs.out_cols();
-            for (const Seg& sg : segs) {
-                float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
-                const float* sg_proj = proj + (size_t) sg.row0 * P;
-                float* sg_conv = conv + (size_t) sg.row0 * cc;
-                float* sg_ab = ab + (size_t) sg.row0 * lab;
-                gdp_conv_prep(sg_proj, P, br.gdp.conv, sg_cst, sg.rows, tgs, sg_conv, nullptr, sg_ab, lab, br.gdp.a_log,
-                              br.gdp.dt_bias, st[r]);
-                gdp_conv_commit(sg_proj, P, 0, sg_cst, 1, sg.rows, tgs, st[r]);
-                gdp_gram(sg_conv, cc, sg_ab, lab, sg.rows, tgs, st[r]);
-            }
-            if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
-            for (const Seg& sg : segs) {
-                float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
-                const float* sg_conv = conv + (size_t) sg.row0 * cc;
-                const float* sg_ab = ab + (size_t) sg.row0 * lab;
-                float* sg_go = go + (size_t) sg.row0 * oc;
-                gdp_scan_prompt(sg_conv, cc, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r]);
+            bool all_conv_ok = tc_on && (tgs.n == 3);
+            for (const Seg& sg : segs)
+                if (sg.rows < tgs.conv - 1) all_conv_ok = false;
+            if (all_conv_ok) {
+                const size_t tc_bytes = (size_t) (r == 0 ? w.R : tw[r]->R) * (size_t) cc * sizeof(float);
+                for (const Seg& sg : segs) {
+                    float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
+                    float* sg_proj = proj + (size_t) sg.row0 * P;
+                    float* sg_ab = ab + (size_t) sg.row0 * lab;
+                    gdp_conv_prompt(sg_proj, P, br.gdp.conv, sg_cst, sg.rows, tgs, conv, sg_ab, lab, br.gdp.a_log,
+                                    br.gdp.dt_bias, st[r]);
+                }
+                if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
+                for (const Seg& sg : segs) {
+                    float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
+                    const float* sg_proj = proj + (size_t) sg.row0 * P;
+                    float* sg_ab = ab + (size_t) sg.row0 * lab;
+                    float* sg_go = go + (size_t) sg.row0 * oc;
+                    gdp_scan_tc(sg_proj, P, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r], conv, tc_bytes,
+                                false);
+                }
+            } else {
+                for (const Seg& sg : segs) {
+                    float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
+                    const float* sg_proj = proj + (size_t) sg.row0 * P;
+                    float* sg_conv = conv + (size_t) sg.row0 * cc;
+                    float* sg_ab = ab + (size_t) sg.row0 * lab;
+                    gdp_conv_prep(sg_proj, P, br.gdp.conv, sg_cst, sg.rows, tgs, sg_conv, nullptr, sg_ab, lab, br.gdp.a_log,
+                                  br.gdp.dt_bias, st[r]);
+                    gdp_conv_commit(sg_proj, P, 0, sg_cst, 1, sg.rows, tgs, st[r]);
+                    gdp_gram(sg_conv, cc, sg_ab, lab, sg.rows, tgs, st[r]);
+                }
+                if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
+                for (const Seg& sg : segs) {
+                    float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
+                    const float* sg_conv = conv + (size_t) sg.row0 * cc;
+                    const float* sg_ab = ab + (size_t) sg.row0 * lab;
+                    float* sg_go = go + (size_t) sg.row0 * oc;
+                    gdp_scan_prompt(sg_conv, cc, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r]);
+                }
             }
         } else {
-            gdp_conv_prep(proj, P, br.gdp.conv, cst, rows, tgs, conv, nullptr, ab, lab, br.gdp.a_log, br.gdp.dt_bias, st[r]);
-            gdp_conv_commit(proj, P, 0, cst, 1, rows, tgs, st[r]);
-            gdp_gram(conv, cc, ab, lab, rows, tgs, st[r]);
-            if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
-            gdp_scan_prompt(conv, cc, ab, lab, gst, gst, rows, tgs, go, st[r]);
+            static const bool tc_on = [] {
+                const char* e = std::getenv("MISTRAL5_GDP_SCAN_TC");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
+            if (tc_on && rows >= tgs.conv - 1 && tgs.n == 3) {
+                const size_t tc_bytes = (size_t) (r == 0 ? w.R : tw[r]->R) * (size_t) cc * sizeof(float);
+                gdp_conv_prompt(proj, P, br.gdp.conv, cst, rows, tgs, conv, ab, lab, br.gdp.a_log, br.gdp.dt_bias, st[r]);
+                if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
+                gdp_scan_tc(proj, P, ab, lab, gst, gst, rows, tgs, go, st[r], conv, tc_bytes, false);
+            } else {
+                gdp_conv_prep(proj, P, br.gdp.conv, cst, rows, tgs, conv, nullptr, ab, lab, br.gdp.a_log, br.gdp.dt_bias, st[r]);
+                gdp_conv_commit(proj, P, 0, cst, 1, rows, tgs, st[r]);
+                gdp_gram(conv, cc, ab, lab, rows, tgs, st[r]);
+                if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
+                gdp_scan_prompt(conv, cc, ab, lab, gst, gst, rows, tgs, go, st[r]);
+            }
         }
         void* gn_codes = chunk ? (r == 0 ? prompt->input_planes() : prompt->tp_input_planes(r))
                                : (r == 0 ? w.xq : tw[r]->xq);

@@ -708,6 +708,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "mistral5: parked MTP cells mismatch"};
         if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        cells_valid_ = 0;
         for (int r = 0; r < N; ++r) {
             cudaSetDevice(m_.tp_dev(r));
             if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess ||
@@ -724,6 +725,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                 return core::device_copy(mtp_cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
             }))
             return {model::Status::Error, "mistral5: writing MTP cells back failed"};
+        cells_valid_ = positions;
         return {};
     }
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||

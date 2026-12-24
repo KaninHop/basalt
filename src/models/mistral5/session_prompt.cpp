@@ -350,6 +350,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
     for (int i : active_idx) {
         Session* s = static_cast<Session*>(sessions[i]);
         s->stale_ = true;
+        s->cells_valid_ = std::min(s->cells_valid_, reqs[i].pos);
         if (!s->settle(reqs[i].pos, err)) return {model::Status::Error, "mistral5: " + err};
         s->hist_.resize((size_t) std::min<int64_t>(reqs[i].pos, (int64_t) s->hist_.size()));
         if (!s->verdict_on_) m_.draft_ctx(reqs[i].tokens, reqs[i].n_tokens, -1, stream_);
@@ -958,6 +959,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 sg.s->win_rows_ = 0;
                 sg.s->head_rows_ = 0;
                 sg.s->stale_ = false;
+                sg.s->cells_valid_ = sg.pos + sg.rows;
             }
         }
 

@@ -8,11 +8,14 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 
 namespace bk = basalt::kernels;
 
@@ -394,30 +397,100 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return draw(v.reqs[i], 0, v.head[i], v.stream, err);
 }
 
+namespace {
+
+constexpr int kCompactBatchMinRows = 8;
+
+struct CompactSamplerStats {
+    bool enabled = false;
+    std::atomic<uint64_t> attempts{0};
+    std::atomic<uint64_t> compact_ok{0};
+    std::atomic<uint64_t> overflow_1{0};
+    std::atomic<uint64_t> overflow_multi{0};
+    std::atomic<uint64_t> rej_greedy{0};
+    std::atomic<uint64_t> rej_verdict{0};
+    std::atomic<uint64_t> rej_history{0};
+    std::atomic<uint64_t> rej_narrow{0};
+    std::atomic<uint64_t> rej_unbatchable{0};
+    std::atomic<uint64_t> rej_mismatch{0};
+    std::atomic<uint64_t> rej_small_batch{0};
+    std::atomic<uint64_t> events{0};
+    CompactSamplerStats() {
+        const char* e = std::getenv("MISTRAL5_SAMPLER_STATS");
+        enabled = e && e[0] == '1' && e[1] == '\0';
+    }
+    void maybe_log() {
+        if (!enabled) return;
+        const uint64_t n = events.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n % 512 == 0) {
+            basalt::log::info("basalt mistral5",
+                              "compact sampler stats: attempts=%llu ok=%llu ovf1=%llu ovfN=%llu | rej greedy=%llu "
+                              "verdict=%llu history=%llu narrow=%llu unbatch=%llu mismatch=%llu small=%llu",
+                              (unsigned long long) attempts.load(std::memory_order_relaxed),
+                              (unsigned long long) compact_ok.load(std::memory_order_relaxed),
+                              (unsigned long long) overflow_1.load(std::memory_order_relaxed),
+                              (unsigned long long) overflow_multi.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_greedy.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_verdict.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_history.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_narrow.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_unbatchable.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_mismatch.load(std::memory_order_relaxed),
+                              (unsigned long long) rej_small_batch.load(std::memory_order_relaxed));
+        }
+    }
+};
+
+CompactSamplerStats& sampler_stats() {
+    static CompactSamplerStats s;
+    return s;
+}
+
+}  // namespace
+
 // Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has a contiguous
-// segment whose rows all take the head, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc),
-// a list past the narrow path, and the same settings as slot 0 but for its seed and draw index. Each row's pick is then the
-// one its own call makes.
+// segment whose rows all take the head, a request that samples (no history, no bias or mask of its own, no xtc),
+// either a list past the narrow path (> 64) or a bounded top_k in 33..64 when total rows > 8, and the same settings
+// as slot 0 but for its seed and draw index. Each row's pick is then the one its own call makes.
 bool Session::batch_draw_rows(const model::BatchView& v) {
-    if (v.n > 0 && static_cast<Session*>(v.ss[0])->batch_tp_greedy_) return false;
+    auto& st = sampler_stats();
+    const bool log_rej = st.enabled && v.n >= 2;
+    auto reject = [&](std::atomic<uint64_t>& c) {
+        if (log_rej) {
+            c.fetch_add(1, std::memory_order_relaxed);
+            st.maybe_log();
+        }
+        return false;
+    };
+    if (v.n > 0 && static_cast<Session*>(v.ss[0])->batch_tp_greedy_) return reject(st.rej_greedy);
     bk::SamplerParams* own = m_.batch().rows_p;
     const model::BatchWindow::Seg& s0 = v.w.segs[0];
     int total = 0;
+    bool any_narrow_compact = false;
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         // The driver decides before batch_take updates each slot's compact output.
-        if (static_cast<Session*>(v.ss[i])->verdict_on_) return false;
-        if (sg.rows < 1 || v.head[i] != sg.rows || sg.row0 != s0.row0 + total || total + sg.rows > kBatchCap ||
-            r.sampling == nullptr || (r.history != nullptr && r.history_len > 0))
-            return false;
+        if (static_cast<Session*>(v.ss[i])->verdict_on_) return reject(st.rej_verdict);
+        if (sg.rows < 1 || v.head[i] != sg.rows || sg.row0 != s0.row0 + total || total + sg.rows > kBatchCap)
+            return reject(st.rej_mismatch);
+        if (r.sampling == nullptr) return reject(st.rej_greedy);
+        if (r.history != nullptr && r.history_len > 0) return reject(st.rej_history);
         total += sg.rows;
         own[i] = *r.sampling;
         own[i].logit_bias = static_cast<Session*>(v.ss[i])->draws_.bias();
-        if (!bk::sampler_rows_batchable(own[i]) || bk::sampler_list_len(own[i].top_k, g_.n_vocab) <= bk::kSamplerNarrowMax ||
-            (i > 0 && !bk::sampler_rows_share(own[0], own[i])))
-            return false;
+        // Mistral 5 does not use speculative drawn drafts (drafts/q_ids/q_p/n_drawn), so unseeded
+        // API traffic with draw_drafts=true is safe to batch through batch_draw_all.
+        own[i].draw_drafts = false;
+        if (!bk::sampler_rows_batchable(own[i])) {
+            return reject((own[i].greedy || own[i].temperature <= 0.0f) ? st.rej_greedy : st.rej_unbatchable);
+        }
+        const int list_len = bk::sampler_list_len(own[i].top_k, g_.n_vocab);
+        if (list_len <= 32) return reject(st.rej_narrow);
+        if (list_len <= bk::kSamplerNarrowMax) any_narrow_compact = true;
+        if (i > 0 && !bk::sampler_rows_share(own[0], own[i])) return reject(st.rej_mismatch);
     }
+    if (any_narrow_compact && total <= kCompactBatchMinRows) return reject(st.rej_small_batch);
     return true;
 }
 
@@ -430,7 +503,6 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     uint64_t ids[2 * kBatchCap] = {};
     // sampler_wide.cuh handles up to kWideRows (8) rows in one parallel pass across w.side[], so keep
     // batches of at most 8 rows on the baseline sample_wide path with no extra host_sync.
-    constexpr int kCompactBatchMinRows = 8;
     int off[kBatchCap] = {};
     uint8_t slot_of[kBatchCap] = {};
     uint8_t local_row[kBatchCap] = {};
@@ -459,6 +531,24 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     }
     float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
     const size_t cs_bytes = (size_t) bs.w.R * g_.n_embd * sizeof(float);
+    const bool narrow_list = bk::sampler_list_len(shared.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
+    auto fallback_rows = [&]() -> bool {
+        if (narrow_list) {
+            for (int t = 0; t < total; ++t) {
+                bk::SamplerParams row_sp = own[slot_of[t]];
+                row_sp.counter += (uint64_t) local_row[t];
+                row_sp.row_seeds = nullptr;
+                row_sp.row_counters = nullptr;
+                bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
+                                  v.stream);
+            }
+        } else {
+            bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+        }
+        return cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) == cudaSuccess;
+    };
+    auto& st = sampler_stats();
+    if (st.enabled) st.attempts.fetch_add(1, std::memory_order_relaxed);
     const bool compact = total > kCompactBatchMinRows && !(shared.greedy || shared.temperature <= 0.0f) &&
                          bk::try_sample_compact(logits, total, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
     if (compact) {
@@ -472,10 +562,13 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
             if (bs.picks_h[t] < 0) ++bad;
         if (bad > 0) {
             if (bad == 1) {
+                if (st.enabled) st.overflow_1.fetch_add(1, std::memory_order_relaxed);
                 for (int t = 0; t < total; ++t) {
                     if (bs.picks_h[t] >= 0) continue;
                     bk::SamplerParams row_sp = own[slot_of[t]];
                     row_sp.counter += (uint64_t) local_row[t];
+                    row_sp.row_seeds = nullptr;
+                    row_sp.row_counters = nullptr;
                     bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
                                       v.stream);
                     if (cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t), cudaMemcpyDeviceToHost,
@@ -485,9 +578,8 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
                     }
                 }
             } else {
-                bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) !=
-                    cudaSuccess) {
+                if (st.enabled) st.overflow_multi.fetch_add(1, std::memory_order_relaxed);
+                if (!fallback_rows()) {
                     err = "the pick failed";
                     return false;
                 }
@@ -496,14 +588,16 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
                 err = "the pick failed";
                 return false;
             }
+        } else if (st.enabled) {
+            st.compact_ok.fetch_add(1, std::memory_order_relaxed);
         }
     } else {
-        bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        if (!fallback_rows()) {
             err = "the pick failed";
             return false;
         }
     }
+    st.maybe_log();
     for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + off[i];
     return true;
 }

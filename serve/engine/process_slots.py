@@ -14,6 +14,20 @@ from serve.engine.process_lines import request_err
 # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
 SHARED_HEAD_MIN = 1024
 
+_UNSET = object()
+
+
+def request_variant(sampling: dict | None) -> tuple[bool, bool]:
+    """Canonical (is_verdict, is_derisked) key for cache/prefix/variant isolation."""
+    if isinstance(sampling, dict) and sampling.get("verdict") is True:
+        return (True, False)
+    if isinstance(sampling, dict):
+        on = sampling.get("derisked")
+        if not isinstance(on, bool):
+            on = sampling.get("experimental_speed_projection")
+        return (False, bool(on) if isinstance(on, bool) else False)
+    return (False, False)
+
 
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
@@ -32,7 +46,7 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None):
+                                born: int | None = None, received: int | None = None, variant=_UNSET):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped."""
@@ -92,7 +106,7 @@ class EngineSlots:
                             self._check_bdone(slot, fields, received, cancelled, stop_sent=True)
                     generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
                     self._hold(slot, prompt_size + generated - 1 if prompt_size is not None and generated else 0,
-                               cancelled=cancelled)
+                               cancelled=cancelled, variant=variant)
                     return fields
                 finally:
                     self.slot_busy[slot] = False
@@ -295,25 +309,14 @@ class EngineSlots:
             return (sum(1 for b in self.slot_busy if not b) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
-    @staticmethod
-    def request_variant(sampling: dict | None) -> tuple[bool, bool | None]:
-        """(is_verdict, derisked_bool_or_None) for cache/variant isolation."""
-        if isinstance(sampling, dict) and sampling.get("verdict") is True:
-            return (True, None)
-        if isinstance(sampling, dict) and isinstance(sampling.get("derisked"), bool):
-            return (False, sampling["derisked"])
-        return (False, None)
+    request_variant = staticmethod(request_variant)
 
     @staticmethod
     def variant_compatible(slot_var, req_var) -> bool:
         """Whether a slot's cached state matches a request's Verdict/Base/Derisked variant."""
         if slot_var is None or req_var is None:
             return True
-        if slot_var[0] != req_var[0]:
-            return False
-        if isinstance(slot_var[1], bool) and isinstance(req_var[1], bool) and slot_var[1] != req_var[1]:
-            return False
-        return True
+        return slot_var == req_var
 
     def reusable_prefix(self, meet: list[int], size: int, session: str | None = None,
                         turns=(), variant=None) -> int:
@@ -339,25 +342,28 @@ class EngineSlots:
                     best = m
         return best
 
-    def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
+    def _hold(self, slot: int, count: int, *, cancelled: bool = False, variant=_UNSET) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         with self.slot_cv:
             self.slot_held[slot] = max(0, int(count))
             self.slot_epoch[slot] += 1
             sv = getattr(self, "slot_variant", None)
-            if sv is not None and slot < len(sv) and int(count) <= 0:
-                sv[slot] = None
+            if sv is not None and slot < len(sv):
+                if variant is not _UNSET:
+                    sv[slot] = variant if int(count) > 0 else None
+                elif int(count) <= 0:
+                    sv[slot] = None
             sc = getattr(self, "slot_cancelled", None)
             if sc is not None and slot < len(sc):
                 sc[slot] = bool(cancelled)
             self.slot_cv.notify_all()
 
-    def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False) -> None:
+    def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False, variant=_UNSET) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
         the last) there."""
         if slot is None:
             return
-        self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled)
+        self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled, variant=variant)
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings, expected_gen=None):

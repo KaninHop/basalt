@@ -386,6 +386,23 @@ class PrefixCoalescing(test_parallel.ParallelCase):
         self.assertEqual(self.reads(), [])
         self.clean()
 
+    def test_incompatible_variants_do_not_serialize_on_shared_prefix(self):
+        self.start_prefix(gate=True)
+        shared = [11] * 9000
+        prompt = shared + [21] * 1000
+        base_w = self.worker(prompt, sampling={"derisked": False})
+        self.wait_for(lambda: len(self.reads()) == 1, "base leader entered prefill")
+        derisked_w = self.worker(prompt, sampling={"derisked": True})
+        verdict_w = self.worker(prompt, sampling={"verdict": True})
+        self.wait_for(lambda: self.engine.waiting == 2, "incompatible variants bypass prefix wait to control")
+        self.assertEqual(getattr(self.engine, "prefix_waiting", 0), 0)
+        base_follower = self.worker(prompt, sampling={"derisked": False})
+        self.wait_for(lambda: getattr(self.engine, "prefix_waiting", 0) == 1, "same-variant follower coalesces")
+        self.assertEqual(self.engine.waiting, 2)
+        self.engine._send("PREFILL ok")
+        self.joined([base_w, derisked_w, verdict_w, base_follower])
+        self.clean()
+
 
 class PrefixKeys(unittest.TestCase):
     def test_ready_process_waits_for_restart_publication_before_control_is_owned(self):
@@ -594,6 +611,16 @@ class PrefixKeys(unittest.TestCase):
                     e._head(8, [1], 1)
         e._prompt_exchange = lambda payload, expected_gen=None: ("PHEAD 8 1:2048", e.gen)
         self.assertEqual(e._head(8, [1], 1), {1: 2048})
+
+    def test_prefix_key_isolates_variants(self):
+        base_omitted = prefix_key({}, None, None, False)
+        base_false = prefix_key({"derisked": False}, None, None, False)
+        derisked = prefix_key({"derisked": True}, None, None, False)
+        verdict = prefix_key({"verdict": True}, None, None, False)
+        self.assertEqual(base_omitted, base_false)
+        self.assertNotEqual(base_omitted, derisked)
+        self.assertNotEqual(base_omitted, verdict)
+        self.assertNotEqual(derisked, verdict)
 
 
 if __name__ == "__main__":

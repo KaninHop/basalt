@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.process_slots import request_variant
 from serve.prompt import ADAPTER_KEY, REPLY_KEY
 
 
@@ -36,8 +37,9 @@ def prefix_key(sampling, embeddings, session, pin_session):
         else:
             media = digest.digest()
     adapter = sampling.get(ADAPTER_KEY) or ""
+    variant = request_variant(sampling)
     thinking = tuple(str(sampling.get(k)) for k in ("thinking_temperature", "think_close", "think_close_seq", REPLY_KEY))
-    return session, bool(pin_session), adapter, thinking, media
+    return session, bool(pin_session), adapter, variant, thinking, media
 
 
 class EnginePrefixes:
