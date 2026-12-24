@@ -850,8 +850,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     @staticmethod
     def verdict_key(sampling: dict) -> str:
-        """`verdict=1` key for Verdict-Nano scoring (forces base weights on the engine side)."""
-        return " verdict=1" if sampling.get("verdict") is True else ""
+        """`verdict=1` (and optional `prefix_ck=N`) keys for Verdict-Nano scoring."""
+        if sampling.get("verdict") is not True:
+            return ""
+        ck = sampling.get("prefix_ck")
+        pk = f" prefix_ck={int(ck)}" if isinstance(ck, int) and not isinstance(ck, bool) and ck > 0 else ""
+        return " verdict=1" + pk
 
     def _silent(self, what: str, run: EngineRun) -> EngineSilent:
         """Kill an engine that lost step with the server so the next request restarts it."""

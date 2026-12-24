@@ -606,15 +606,41 @@ void Runtime::end_slot(int b, const char* fin) {
             report_conversations();
         }
     }
+    const bool was_verdict = sl.verdict;
     slot_session(b).set_verdict(false);
     sl.swapped = false;
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && !sl.verdict && o.prompt_cache > 0;
     sl.verdict = false;
-    if (!sl.cached) drop_slot(b);
+    sl.verdict_cached = false;
+    if (was_verdict) {
+        // Retain only the clean base-model shared-evidence prefix checkpoint (strictly < n - 1), never the full prompt.
+        bool kept_prefix = false;
+        if (!was_swapped && o.prompt_cache > 0) {
+            for (auto& c : sl.checks) {
+                if (!c.verdict_only || c.ids.empty()) continue;
+                ConvCheckpoint prefix_ck = std::move(c);
+                sl.checks.clear();
+                sl.ids = prefix_ck.ids;
+                sl.imgs.clear();
+                sl.checks.push_back(std::move(prefix_ck));
+                slot_session(b).kv_trim((int64_t) sl.ids.size());
+                sl.cached = true;
+                sl.verdict_cached = true;
+                kept_prefix = true;
+                break;
+            }
+        }
+        if (!kept_prefix) {
+            sl.cached = false;
+            drop_slot(b);
+        }
+    } else {
+        sl.cached = !was_swapped && o.prompt_cache > 0;
+        if (!sl.cached) drop_slot(b);
+    }
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
@@ -629,6 +655,7 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    sl.verdict_cached = false;
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

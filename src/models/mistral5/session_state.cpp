@@ -481,10 +481,65 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
-    mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    mtp_next_ = verdict_on_ ? -1 : (m_.mtp() && pos > 0 ? pos - 1 : 0);
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;
+    return {};
+}
+
+bool Session::copies_cells() const { return m_.slots() > 1 && !m_.tp2(); }
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    return f != nullptr && &f->m_ == &m_ && f != this && copies_cells() && !f->stale_ && positions > 0 &&
+           positions <= f->backed_;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "mistral5: cannot copy cells from that session"};
+    const auto* f = static_cast<const Session*>(&from);
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || cudaStreamSynchronize(f->stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: stream sync failed before cell copy"};
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            const cudaStream_t st = m_.tp_stream(r);
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: TP stream sync failed before cell copy"};
+            }
+            const int64_t rpos = (positions > r) ? ((positions - 1 - r) / N + 1) : 0;
+            if (rpos > 0 &&
+                cudaMemcpyAsync(tp_sdsa_cells_[r], f->tp_sdsa_cells_[r], (size_t) rpos * (size_t) cs_sdsa_,
+                                cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: copying TP Split-KV cells failed"};
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            cudaSetDevice(m_.tp_dev(r));
+            if (cudaStreamSynchronize(m_.tp_stream(r)) != cudaSuccess) {
+                cudaSetDevice(m_.device());
+                return {model::Status::Error, "mistral5: TP stream sync failed after cell copy"};
+            }
+        }
+        cudaSetDevice(m_.device());
+        if (m_.mtp() && !m_.tp_mtp_sharded()) {
+            if (cudaMemcpyAsync(mtp_cells_, f->mtp_cells_, (size_t) positions * (size_t) cs_mtp_,
+                                cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: copying MTP cells failed"};
+        }
+        return {};
+    }
+    if (cudaMemcpyAsync(cells_, f->cells_, (size_t) positions * (size_t) cs_, cudaMemcpyDeviceToDevice, stream_) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: copying cells failed"};
     return {};
 }
 

@@ -170,3 +170,32 @@ def calibrate(names: list[str], kind: str, logprobs_by_id: dict[int, float]) -> 
     probs = {k: v / total for k, v in zip(names, weights)}
     pick = ("yes" if probs["yes"] >= 0.5 else "no") if kind == "noul" else max(sorted(probs), key=probs.get)
     return {"choice": pick, "probs": probs}
+
+
+def common_prefix_len(seqs: list[list[int]]) -> int:
+    """Exact longest common token-ID prefix across `seqs`, strictly capped at `min_len - 2`."""
+    if len(seqs) < 2:
+        return 0
+    min_len = min(len(s) for s in seqs)
+    cap = min_len - 2
+    if cap <= 0:
+        return 0
+    first = seqs[0]
+    for i in range(cap):
+        tok = first[i]
+        for s in seqs[1:]:
+            if s[i] != tok:
+                return i
+    return cap
+
+
+def batch_prefix_checkpoint(seqs: list[list[int]], min_prefix: int = 64, min_saved: int = 512) -> int:
+    """Return a shared-evidence prefix checkpoint position when batch reuse pays off, else 0."""
+    if len(seqs) < 2:
+        return 0
+    lcp = common_prefix_len(seqs)
+    if lcp < min_prefix:
+        return 0
+    if (len(seqs) - 1) * lcp < min_saved:
+        return 0
+    return lcp

@@ -365,6 +365,10 @@ class ServiceCore:
         else:
             self.verdict_alias = None
         self.fifo = threading.Lock()
+        self._verdict_cond = threading.Condition()
+        self._verdict_jobs: list = []
+        self._verdict_seq: int = 0
+        self._verdict_workers: list[threading.Thread] = []
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}

@@ -160,6 +160,7 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t req_prefix_ck{-1};
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};

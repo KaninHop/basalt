@@ -57,6 +57,7 @@ Flow Request::parse() {
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_verdict = 0;   // verdict=0|1: Verdict-Nano adapter on the final prompt token (forces cvec=0)
+    req_prefix_ck = -1;   // prefix_ck=N: Verdict-Nano shared-evidence base-model prefix checkpoint position
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
@@ -99,6 +100,7 @@ Flow Request::parse() {
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "verdict") req_verdict = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "prefix_ck") req_prefix_ck = std::atoll(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);

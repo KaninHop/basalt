@@ -320,6 +320,7 @@ public:
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};
+    bool live_verdict{};
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
     basalt::core::CheckpointDeferral ckd{};
@@ -596,6 +597,7 @@ public:
         // backs it again.
         bool swapped = false;
         bool verdict = false;
+        bool verdict_cached = false;
         std::vector<basalt::core::ConversationKv> swap;
         std::vector<uint8_t> swap_state;
     };
@@ -670,6 +672,7 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
         std::vector<ConvCheckpoint> checks;
+        bool live_verdict = false;
     };
     SoloBook* solo_out{};
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
@@ -681,11 +684,13 @@ public:
             solo_out->live_imgs.clear();
             solo_out->live_ok = false;
             solo_out->checks.clear();
+            solo_out->live_verdict = false;
         } else {
             live.clear();
             live_imgs.clear();
             live_ok = false;
             checks.clear();
+            live_verdict = false;
         }
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }

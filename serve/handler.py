@@ -892,7 +892,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _verdict(self, payload):
             """POST /v1/verdict: Verdict-Nano single-pass calibrated decision scoring (single dict or array batch)."""
-            from serve.verdict import calibrate, encode_verdict_ids, parse_verdict_items
+            from serve.verdict import encode_verdict_ids, parse_verdict_items
 
             requested = payload.get("model") if isinstance(payload, dict) else None
             if requested is not None:
@@ -911,21 +911,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.svc.load()
             encoded = [(item, *encode_verdict_ids(self.svc.tok, item)) for item in items]
             cancel = self._client_cancel()
-            max_workers = min(len(encoded), max(1, int(getattr(self.svc.engine, "batch", 1) or 1)))
-            if len(encoded) == 1 or max_workers == 1:
-                results = []
-                for item, ids, names, _ in encoded:
-                    lps = self.svc.run_verdict(ids, cancel, live=self.live)
-                    cal = calibrate(names, item["kind"], lps)
-                    results.append({"id": item["id"], **cal})
-            else:
-                def run_one(entry):
-                    item, ids, names, _ = entry
-                    lps = self.svc.run_verdict(ids, cancel, live=self.live)
-                    cal = calibrate(names, item["kind"], lps)
-                    return {"id": item["id"], **cal}
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    results = list(pool.map(run_one, encoded))
+            results = self.svc.run_verdict_batch(encoded, cancel, live=self.live)
             self._json(200, results if is_batch else results[0])
 
         def _end_request(self) -> None:

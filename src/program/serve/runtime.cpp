@@ -576,6 +576,7 @@ bool Runtime::slot_turn_checkpoint(int b, bool is_root) {
         err.clear();
         return true;
     }
+    c.verdict_only = sl.verdict;
     c.used = ++check_clock;
     // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
     const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;

@@ -158,6 +158,26 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
     set_active(b >= 0 ? b : 0);
+    const bool is_verdict_cached = b >= 0 ? bs[(size_t) b].verdict_cached : live_verdict;
+    if (is_verdict_cached) {
+        session().kv_trim(0);
+        set_active(active);
+        if (b >= 0) {
+            bs[(size_t) b].cached = false;
+            bs[(size_t) b].verdict_cached = false;
+            bs[(size_t) b].partial = false;
+            bs[(size_t) b].partial_prompt.clear();
+            bs[(size_t) b].partial_imgs.clear();
+        } else {
+            live_ok = false;
+            live_verdict = false;
+        }
+        ids.clear();
+        imgs.clear();
+        cks.clear();
+        if (b == 0 && slot0_solo()) clear_solo_book();
+        return true;
+    }
     const int64_t tokens = (int64_t) ids.size();
     const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                        imgs.size() * sizeof(ImgKey);

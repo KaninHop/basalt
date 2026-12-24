@@ -33,12 +33,14 @@ bool Request::leave_in_slot() {
         runtime_.live = std::move(solo_book.live);
         runtime_.live_imgs = std::move(solo_book.live_imgs);
         runtime_.live_ok = solo_book.live_ok;
+        runtime_.live_verdict = solo_book.live_verdict;
         runtime_.cvec_cached = solo_book.cvec;
         runtime_.checks = std::move(solo_book.checks);
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
             runtime_.live_imgs.clear();
             runtime_.live_ok = false;
+            runtime_.live_verdict = false;
             runtime_.checks.clear();
         }
         runtime_.solo_draft_back(!solo_moved);
@@ -55,6 +57,7 @@ Flow Request::complete() {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0 && (req_verdict == 0 || batch_first);
+        runtime_.live_verdict = (req_verdict != 0);
     }
     runtime_.ckd_finish();
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
@@ -243,7 +246,8 @@ Flow Request::complete() {
             sb.ids = runtime_.live;
             sb.cvec = runtime_.cvec_cached;
             sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0 && !runtime_.live_verdict;
+            sb.verdict_cached = false;
             sb.idle_busy = runtime_.busy_now();
             sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);

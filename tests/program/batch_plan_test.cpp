@@ -744,6 +744,61 @@ int run_batch_plan_test() {
               "mixed_prefill_decode_budget: threshold 0 keeps 512 at long context");
     }
 
+    {
+        using basalt::program::serve::RaggedSingleLanePlan;
+        using basalt::program::serve::RaggedSlotInfo;
+        using basalt::program::serve::plan_ragged_single_lane;
+
+        // 1. Verdict-only mixed mode uses verdict_mixed_budget (1024) and packs shortest remaining first (SRPT).
+        const RaggedSingleLanePlan p1 = plan_ragged_single_lane(
+            {{700, 0, true}, {250, 0, true}, {500, 0, true}, {150, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(p1.verdict_only && p1.has_verdict && p1.budget == 1024 &&
+                  p1.alloc == std::vector<int>({124, 250, 500, 150}),
+              "plan_ragged_single_lane: Verdict-only mixed mode uses 1024 budget in SRPT order");
+
+        // 2. Verdict + 200k chat mixed mode: Verdict is NOT halved to 256; chat gets 0 while Verdict isn't satisfied.
+        const RaggedSingleLanePlan p2 = plan_ragged_single_lane(
+            {{2000, 200000, false}, {600, 0, true}, {600, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(p2.verdict_only && p2.alloc == std::vector<int>({0, 600, 424}),
+              "plan_ragged_single_lane: 200k chat never halves Verdict budget or steals Verdict tokens");
+
+        // 3. Verdict tiny tail (80 tok) + short chat mixed mode: Verdict gets 80, chat backfills 512 - 80 = 432.
+        const RaggedSingleLanePlan p3 = plan_ragged_single_lane(
+            {{1000, 4096, false}, {80, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(!p3.verdict_only && p3.has_verdict && p3.alloc == std::vector<int>({432, 80}),
+              "plan_ragged_single_lane: short chat backfills remaining 512 mixed budget after tiny Verdict tail");
+
+        // 4. Non-Verdict mixed mode keeps exact 512 / 256 equal-share behavior.
+        const RaggedSingleLanePlan p4 = plan_ragged_single_lane(
+            {{1000, 4096, false}, {1000, 4096, false}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(!p4.has_verdict && !p4.verdict_only && p4.budget == 512 &&
+                  p4.alloc == std::vector<int>({256, 256}),
+              "plan_ragged_single_lane: non-Verdict mixed short context keeps 512 equal share");
+
+        const RaggedSingleLanePlan p5 = plan_ragged_single_lane(
+            {{1000, 200000, false}, {1000, 4096, false}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(!p5.has_verdict && p5.budget == 256 && p5.alloc == std::vector<int>({128, 128}),
+              "plan_ragged_single_lane: non-Verdict mixed long context keeps 256 equal share");
+
+        // 5. Pure prefill (has_decoding = false): Verdict + 200k chat does NOT mix 200k chat into Verdict round.
+        const RaggedSingleLanePlan p6 = plan_ragged_single_lane(
+            {{2000, 200000, false}, {300, 0, true}},
+            /*has_decoding=*/false, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072);
+        check(p6.verdict_only && p6.alloc == std::vector<int>({0, 300}),
+              "plan_ragged_single_lane: pure prefill keeps 200k chat out of Verdict round");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

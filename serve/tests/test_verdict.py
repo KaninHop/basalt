@@ -20,7 +20,9 @@ from serve.verdict import (
     SEPARATOR,
     SUFFIX,
     TEMPS,
+    batch_prefix_checkpoint,
     calibrate,
+    common_prefix_len,
     encode_verdict_ids,
     parse_verdict_items,
     render_verdict_prompt,
@@ -178,11 +180,27 @@ class VerdictUnitTests(unittest.TestCase):
 
     def test_sampling_keys_verdict(self):
         self.assertEqual(ProcessEngine.verdict_key({"verdict": True}), " verdict=1")
-        self.assertEqual(ProcessEngine.verdict_key({"verdict": False}), "")
+        self.assertEqual(ProcessEngine.verdict_key({"verdict": True, "prefix_ck": 128}), " verdict=1 prefix_ck=128")
+        self.assertEqual(ProcessEngine.verdict_key({"verdict": True, "prefix_ck": 0}), " verdict=1")
+        self.assertEqual(ProcessEngine.verdict_key({"verdict": False, "prefix_ck": 128}), "")
         self.assertEqual(ProcessEngine.verdict_key({}), "")
-        sk = ProcessEngine.sampling_keys({"verdict": True, "derisked": False, "temperature": 0.0})
+        sk = ProcessEngine.sampling_keys({"verdict": True, "prefix_ck": 96, "derisked": False, "temperature": 0.0})
         self.assertIn(" cvec=0", sk)
         self.assertIn(" verdict=1", sk)
+        self.assertIn(" prefix_ck=96", sk)
+
+    def test_common_prefix_and_checkpoint_gate(self):
+        shared = list(range(1, 201))
+        seqs = [shared + [900 + i, 999, 888] for i in range(6)]
+        self.assertEqual(common_prefix_len(seqs), 200)
+        self.assertEqual(batch_prefix_checkpoint(seqs), 200)
+        # Capped at min_len - 2 even when sequences are identical
+        identical = [list(range(1, 101)), list(range(1, 101))]
+        self.assertEqual(common_prefix_len(identical), 98)
+        # Below min_prefix or min_saved returns 0
+        self.assertEqual(batch_prefix_checkpoint([list(range(50)), list(range(50))]), 0)
+        self.assertEqual(batch_prefix_checkpoint([list(range(100)) + [1], list(range(100)) + [2]]), 0)
+        self.assertEqual(batch_prefix_checkpoint([list(range(100))]), 0)
 
 
 class _FakeTemplate:
@@ -260,6 +278,104 @@ class VerdictHttpTests(unittest.TestCase):
         lp = data["choices"][0]["logprobs"]
         self.assertEqual(lp["tokens"], [" A"])
         self.assertEqual(len(lp["top_logprobs"][0]), 7)
+
+    def test_batch_coordinator_prefix_priming_and_srpt(self):
+        import time
+
+        self.engine.batch = 2
+        order_log: list[tuple[str, int, int | None, str]] = []
+        log_mu = threading.Lock()
+        prime_entered = threading.Event()
+        release_prime = threading.Event()
+
+        def fake_run_verdict(ids, cancel, live=None, prefix_ck=0):
+            tag = "item"
+            if ids[0] == 1000:
+                tag = "A"
+            elif ids[0] == 2000:
+                tag = "B"
+            elif ids[0] == 3000:
+                tag = "small"
+            idx_val = ids[-1]
+            with log_mu:
+                order_log.append((tag, idx_val, prefix_ck or None, "start"))
+            if tag == "A" and prefix_ck > 0:
+                prime_entered.set()
+                release_prime.wait(timeout=2.0)
+            else:
+                time.sleep(0.01)
+            with log_mu:
+                order_log.append((tag, idx_val, prefix_ck or None, "end"))
+            return {LETTERS[i]: (10.0 if i == 0 else -5.0) for i in range(len(LETTERS))}
+
+        self.svc.run_verdict = fake_run_verdict  # type: ignore[method-assign]
+
+        def make_enc(prefix_head: int, count: int, shared_len: int = 200):
+            out = []
+            for k in range(count):
+                item = {"id": f"{prefix_head}-{k}", "kind": "choice"}
+                ids = [prefix_head] * shared_len + [777, k]
+                out.append((item, ids, ["a", "b"], 3))
+            return out
+
+        enc_a = make_enc(1000, 6, shared_len=200)
+        enc_b = make_enc(2000, 6, shared_len=200)
+        enc_small = make_enc(3000, 1, shared_len=10)
+        out_map: dict[str, list] = {}
+        err_map: dict[str, BaseException] = {}
+
+        def run_job(name, enc):
+            try:
+                out_map[name] = self.svc.run_verdict_batch(enc, threading.Event())
+            except BaseException as exc:
+                err_map[name] = exc
+
+        ta = threading.Thread(target=run_job, args=("A", enc_a))
+        ta.start()
+        self.assertTrue(prime_entered.wait(timeout=2.0))
+        # While A item 0 is priming, start small (1 item) and verify it jumps ahead via SRPT.
+        ts = threading.Thread(target=run_job, args=("small", enc_small))
+        ts.start()
+        ts.join(timeout=2.0)
+        self.assertFalse(ts.is_alive())
+        # Queue B while A is still priming, then release A item 0.
+        tb = threading.Thread(target=run_job, args=("B", enc_b))
+        tb.start()
+        time.sleep(0.02)
+        release_prime.set()
+        ta.join(timeout=3.0)
+        tb.join(timeout=3.0)
+        self.assertEqual(err_map, {})
+        self.assertEqual(len(out_map["A"]), 6)
+        self.assertEqual(len(out_map["B"]), 6)
+        self.assertEqual(len(out_map["small"]), 1)
+
+        # Prefix priming invariant: A item 0 has prefix_ck=200 and ends before any other A item starts.
+        a_prime_end = next(i for i, e in enumerate(order_log) if e == ("A", 0, 200, "end"))
+        a_other_starts = [i for i, e in enumerate(order_log) if e[0] == "A" and e[1] != 0 and e[3] == "start"]
+        self.assertTrue(a_other_starts)
+        self.assertTrue(all(i > a_prime_end for i in a_other_starts))
+        self.assertTrue(all(order_log[i][2] is None for i in a_other_starts))
+
+        # SRPT invariant: small ran while A was still priming.
+        self.assertTrue(any(e[0] == "small" and e[3] == "end" for e in order_log[:a_prime_end]))
+
+    def test_batch_coordinator_error_and_cancel(self):
+        self.engine.batch = 2
+
+        def fail_run(ids, cancel, live=None, prefix_ck=0):
+            raise RuntimeError("boom")
+
+        self.svc.run_verdict = fail_run  # type: ignore[method-assign]
+        enc = [({"id": "0", "kind": "choice"}, [1, 2, 3, 4], ["a", "b"], 3),
+               ({"id": "1", "kind": "choice"}, [1, 2, 3, 5], ["a", "b"], 3)]
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            self.svc.run_verdict_batch(enc, threading.Event())
+
+        ev = threading.Event()
+        ev.set()
+        res = self.svc.run_verdict_batch(enc, ev)
+        self.assertEqual(res, [None, None])
 
 
 if __name__ == "__main__":

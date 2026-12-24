@@ -312,7 +312,10 @@ public:
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
     void set_control_vector(bool on) override { dwm_on_ = on; }
-    void set_verdict(bool on) override { verdict_on_ = on; }
+    void set_verdict(bool on) override {
+        verdict_on_ = on;
+        if (on) mtp_next_ = -1;
+    }
     bool has_verdict() const override { return m_.verdict_loaded(); }
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -381,6 +384,9 @@ public:
     }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
     // session_mtp.cpp

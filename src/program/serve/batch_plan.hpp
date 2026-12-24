@@ -588,4 +588,113 @@ inline int mixed_prefill_decode_budget(int env_budget, int64_t max_read_pos, int
     return 512;
 }
 
+struct RaggedSlotInfo {
+    int avail = 0;
+    int64_t pos = 0;
+    bool verdict = false;
+};
+
+struct RaggedSingleLanePlan {
+    std::vector<int> alloc;
+    int budget = 0;
+    bool verdict_only = false;
+    bool has_verdict = false;
+};
+
+/// Single-lane ragged prefill allocation with Verdict-first SRPT packing and decoupled long-context halving.
+inline RaggedSingleLanePlan plan_ragged_single_lane(const std::vector<RaggedSlotInfo>& slots, bool has_decoding,
+                                                    int pb_cap, int env_budget, int verdict_mixed_budget,
+                                                    int64_t long_ctx_thresh) {
+    RaggedSingleLanePlan plan;
+    const size_t nr = slots.size();
+    plan.alloc.assign(nr, 0);
+    if (nr == 0 || pb_cap <= 0) return plan;
+
+    std::vector<size_t> verdict_idx, nv_idx;
+    for (size_t i = 0; i < nr; ++i) {
+        if (slots[i].avail <= 0) continue;
+        if (slots[i].verdict) verdict_idx.push_back(i);
+        else nv_idx.push_back(i);
+    }
+
+    if (!verdict_idx.empty()) {
+        const int v_budget = has_decoding
+                                 ? std::min(pb_cap, env_budget > 0 ? env_budget : std::max(64, verdict_mixed_budget))
+                                 : pb_cap;
+        plan.budget = v_budget;
+        // SRPT: shortest remaining Verdict item finishes in 1 chunk and frees its slot immediately.
+        std::stable_sort(verdict_idx.begin(), verdict_idx.end(), [&](size_t a, size_t b) {
+            return slots[a].avail < slots[b].avail;
+        });
+        int rem = v_budget;
+        bool all_verdict_done = true;
+        for (size_t idx : verdict_idx) {
+            if (rem <= 0) {
+                all_verdict_done = false;
+                break;
+            }
+            const int add = std::min(slots[idx].avail, rem);
+            plan.alloc[idx] = add;
+            rem -= add;
+            if (add < slots[idx].avail) all_verdict_done = false;
+        }
+        const int used_verdict = v_budget - rem;
+        int used_nv = 0;
+        if (all_verdict_done && rem > 0 && !nv_idx.empty()) {
+            int64_t max_nv_pos = 0;
+            for (size_t idx : nv_idx) max_nv_pos = std::max(max_nv_pos, slots[idx].pos);
+            int nv_rem = 0;
+            if (has_decoding) {
+                const int nv_budget =
+                    std::min(pb_cap, mixed_prefill_decode_budget(env_budget, max_nv_pos, long_ctx_thresh));
+                nv_rem = std::max(0, nv_budget - used_verdict);
+            } else if (!(long_ctx_thresh > 0 && max_nv_pos >= long_ctx_thresh)) {
+                nv_rem = std::max(0, pb_cap - used_verdict);
+            }
+            const int nv_cap = nv_rem;
+            while (nv_rem > 0) {
+                int active_r = 0;
+                for (size_t idx : nv_idx)
+                    if (plan.alloc[idx] < std::min(slots[idx].avail, nv_cap)) ++active_r;
+                if (active_r == 0) break;
+                const int share = std::max(1, nv_rem / active_r);
+                for (size_t idx : nv_idx) {
+                    if (nv_rem <= 0) break;
+                    const int cap_i = std::min(slots[idx].avail, nv_cap);
+                    if (plan.alloc[idx] >= cap_i) continue;
+                    const int add = std::min({share, cap_i - plan.alloc[idx], nv_rem});
+                    plan.alloc[idx] += add;
+                    nv_rem -= add;
+                    used_nv += add;
+                }
+            }
+        }
+        plan.has_verdict = used_verdict > 0;
+        plan.verdict_only = used_verdict > 0 && used_nv == 0;
+        return plan;
+    }
+
+    int64_t max_read_pos = 0;
+    for (const RaggedSlotInfo& s : slots) max_read_pos = std::max(max_read_pos, s.pos);
+    const int decode_budget = mixed_prefill_decode_budget(env_budget, max_read_pos, long_ctx_thresh);
+    const int budget = has_decoding ? std::min(pb_cap, decode_budget) : pb_cap;
+    plan.budget = budget;
+    int rem = budget;
+    while (rem > 0) {
+        int active_r = 0;
+        for (size_t i = 0; i < nr; ++i)
+            if (plan.alloc[i] < std::min(slots[i].avail, budget)) ++active_r;
+        if (active_r == 0) break;
+        const int share = std::max(1, rem / active_r);
+        for (size_t i = 0; i < nr && rem > 0; ++i) {
+            const int cap_i = std::min(slots[i].avail, budget);
+            if (plan.alloc[i] >= cap_i) continue;
+            const int add = std::min({share, cap_i - plan.alloc[i], rem});
+            plan.alloc[i] += add;
+            rem -= add;
+        }
+    }
+    return plan;
+}
+
 }  // namespace basalt::program::serve

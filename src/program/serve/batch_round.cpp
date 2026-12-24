@@ -555,52 +555,87 @@ bool Runtime::batch_round() {
                 const char* e = std::getenv("MISTRAL5_RAGGED_LONG_CTX");
                 return e && e[0] ? std::max<int64_t>(0, std::atoll(e)) : 131072;
             }();
+            static const int verdict_mixed_budget = [] {
+                const char* e = std::getenv("MISTRAL5_VERDICT_MIXED_BUDGET");
+                return e && e[0] ? std::max(64, std::atoi(e)) : 1024;
+            }();
+            static const double verdict_decode_ratio = [] {
+                const char* e = std::getenv("MISTRAL5_VERDICT_DECODE_RATIO");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 0.30;
+            }();
+            static const double verdict_decode_min_ms = [] {
+                const char* e = std::getenv("MISTRAL5_VERDICT_DECODE_MIN_MS");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 20.0;
+            }();
+            static const double verdict_decode_max_ms = [] {
+                const char* e = std::getenv("MISTRAL5_VERDICT_DECODE_MAX_MS");
+                return e && e[0] ? std::max(0.0, std::atof(e)) : 50.0;
+            }();
             if (total_avail > ragged_min_rows && !decoding_slots.empty() && pp_decode_budget_ms_ > 0.0) {
                 // Time-sliced decode burst: strip reading slots so they do not fall through as forced decode rows.
                 act = std::move(decoding_slots);
                 any_reading = false;
                 deduct_pp_burst = true;
             } else if (total_avail > ragged_min_rows) {
-                const int pb_lanes = std::max(1, slot_session(act[0]).prefill_batch_lanes());
-                const int need_lanes = (int) ((total_avail + pb_cap - 1) / pb_cap);
-                const int active_lanes = (decoding_slots.empty() && total_avail > pb_cap)
-                                             ? std::min<int>({pb_lanes, (int) reading_slots.size(), need_lanes})
-                                             : 1;
-                const size_t nr = reading_slots.size();
-                std::vector<int> alloc(nr, 0);
-                if (active_lanes == 1) {
-                    int64_t max_read_pos = 0;
-                    for (int b : reading_slots) max_read_pos = std::max(max_read_pos, bs[(size_t) b].p);
-                    const int decode_budget =
-                        mixed_prefill_decode_budget(ragged_decode_budget_env, max_read_pos, ragged_long_ctx);
-                    const int budget = decoding_slots.empty() ? pb_cap : std::min(pb_cap, decode_budget);
-                    int rem = budget;
-                    while (rem > 0) {
-                        int active_r = 0;
-                        for (size_t i = 0; i < nr; ++i)
-                            if (alloc[i] < std::min(avail[i], budget)) ++active_r;
-                        if (active_r == 0) break;
-                        const int share = std::max(1, rem / active_r);
-                        for (size_t i = 0; i < nr && rem > 0; ++i) {
-                            const int cap_i = std::min(avail[i], budget);
-                            if (alloc[i] >= cap_i) continue;
-                            const int add = std::min({share, cap_i - alloc[i], rem});
-                            alloc[i] += add;
-                            rem -= add;
-                        }
+                bool any_verdict_reading = false;
+                bool has_long_nv_reading = false;
+                for (size_t i = 0; i < reading_slots.size(); ++i) {
+                    if (avail[i] <= 0) continue;
+                    const BSlot& sl = bs[(size_t) reading_slots[i]];
+                    if (sl.verdict) any_verdict_reading = true;
+                    else if (ragged_long_ctx > 0 && sl.p >= ragged_long_ctx) has_long_nv_reading = true;
+                }
+                std::vector<int> sched_slots = reading_slots;
+                std::vector<int> sched_avail = avail;
+                int64_t sched_total_avail = total_avail;
+                // In pure prefill with Verdict + a long-context (128k+) chat slot, keep this round Verdict-only
+                // so a 200k attention pass on Lane 1 never stalls Verdict items on Lane 0.
+                if (decoding_slots.empty() && any_verdict_reading && has_long_nv_reading) {
+                    sched_slots.clear();
+                    sched_avail.clear();
+                    sched_total_avail = 0;
+                    for (size_t i = 0; i < reading_slots.size(); ++i) {
+                        const BSlot& sl = bs[(size_t) reading_slots[i]];
+                        if (!sl.verdict || avail[i] <= 0) continue;
+                        sched_slots.push_back(reading_slots[i]);
+                        sched_avail.push_back(avail[i]);
+                        sched_total_avail += avail[i];
                     }
+                }
+                const int pb_lanes = std::max(1, slot_session(act[0]).prefill_batch_lanes());
+                const int need_lanes = (int) ((sched_total_avail + pb_cap - 1) / pb_cap);
+                const int active_lanes = (decoding_slots.empty() && sched_total_avail > pb_cap)
+                                             ? std::min<int>({pb_lanes, (int) sched_slots.size(), need_lanes})
+                                             : 1;
+                const size_t nr = sched_slots.size();
+                std::vector<int> alloc(nr, 0);
+                bool chunk_verdict_only = false;
+                if (active_lanes == 1) {
+                    std::vector<RaggedSlotInfo> infos(nr);
+                    for (size_t i = 0; i < nr; ++i) {
+                        const BSlot& sl = bs[(size_t) sched_slots[i]];
+                        infos[i] = {sched_avail[i], sl.p, sl.verdict};
+                    }
+                    const RaggedSingleLanePlan plan = plan_ragged_single_lane(
+                        infos, !decoding_slots.empty(), pb_cap, ragged_decode_budget_env,
+                        verdict_mixed_budget, ragged_long_ctx);
+                    alloc = plan.alloc;
+                    chunk_verdict_only = plan.verdict_only;
                 } else {
                     static uint64_t ragged_rot = 0;
                     const size_t rot = (size_t) (ragged_rot++ % nr);
                     std::vector<size_t> order(nr);
                     for (size_t k = 0; k < nr; ++k) order[k] = (k + rot) % nr;
                     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b_idx) {
-                        return std::min(avail[a], pb_cap) > std::min(avail[b_idx], pb_cap);
+                        const bool va = bs[(size_t) sched_slots[a]].verdict;
+                        const bool vb = bs[(size_t) sched_slots[b_idx]].verdict;
+                        if (va != vb) return va;
+                        return std::min(sched_avail[a], pb_cap) > std::min(sched_avail[b_idx], pb_cap);
                     });
                     std::vector<std::vector<size_t>> bins((size_t) active_lanes);
                     std::vector<int64_t> bin_avail((size_t) active_lanes, 0);
                     for (size_t idx : order) {
-                        const int cap_i = std::min(avail[idx], pb_cap);
+                        const int cap_i = std::min(sched_avail[idx], pb_cap);
                         if (cap_i <= 0) continue;
                         int best = 0;
                         for (int p = 1; p < active_lanes; ++p)
@@ -613,12 +648,12 @@ bool Runtime::batch_round() {
                         while (rem > 0) {
                             int active_r = 0;
                             for (size_t i : bins[(size_t) p])
-                                if (alloc[i] < std::min(avail[i], pb_cap)) ++active_r;
+                                if (alloc[i] < std::min(sched_avail[i], pb_cap)) ++active_r;
                             if (active_r == 0) break;
                             const int share = std::max(1, rem / active_r);
                             for (size_t i : bins[(size_t) p]) {
                                 if (rem <= 0) break;
-                                const int cap_i = std::min(avail[i], pb_cap);
+                                const int cap_i = std::min(sched_avail[i], pb_cap);
                                 if (alloc[i] >= cap_i) continue;
                                 const int add = std::min({share, cap_i - alloc[i], rem});
                                 alloc[i] += add;
@@ -637,7 +672,7 @@ bool Runtime::batch_round() {
                 run_slots.reserve(nr);
                 for (size_t i = 0; i < nr; ++i) {
                     if (alloc[i] <= 0) continue;
-                    const int b = reading_slots[i];
+                    const int b = sched_slots[i];
                     BSlot& sl = bs[(size_t) b];
                     const int T = alloc[i];
                     std::vector<int32_t> tb((size_t) T);
@@ -653,7 +688,11 @@ bool Runtime::batch_round() {
                     run_slots.push_back(b);
                 }
                 if (!run_slots.empty()) {
-                    for (int b : run_slots) slot_session(b).set_verdict(bs[(size_t) b].verdict);
+                    chunk_verdict_only = true;
+                    for (int b : run_slots) {
+                        slot_session(b).set_verdict(bs[(size_t) b].verdict);
+                        if (!bs[(size_t) b].verdict) chunk_verdict_only = false;
+                    }
                     const Clock::time_point pt0 = Clock::now();
                     const basalt::model::Result pr = ss[0]->prefill_batch(ss.data(), preqs.data(), (int) run_slots.size());
                     const Clock::time_point pt1 = Clock::now();
@@ -739,8 +778,11 @@ bool Runtime::batch_round() {
                             }
                         if (!decoding_slots.empty() && still_reading) {
                             pp_last_prefill_ms_ = batch_ms;
-                            pp_decode_budget_ms_ =
-                                mixed_decode_burst_ms(batch_ms, pp_decode_ratio, pp_decode_min_ms, pp_decode_max_ms);
+                            pp_decode_budget_ms_ = chunk_verdict_only
+                                                       ? mixed_decode_burst_ms(batch_ms, verdict_decode_ratio,
+                                                                               verdict_decode_min_ms, verdict_decode_max_ms)
+                                                       : mixed_decode_burst_ms(batch_ms, pp_decode_ratio, pp_decode_min_ms,
+                                                                               pp_decode_max_ms);
                             deduct_pp_burst = (pp_decode_budget_ms_ > 0.0);
                         } else {
                             pp_decode_budget_ms_ = 0.0;

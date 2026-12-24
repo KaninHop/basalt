@@ -274,6 +274,9 @@ struct ConversationCheckpoint {
     /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
     /// beside its root and latest turn ends.  Not stored by the disk tier.
     bool anchor = false;
+    /// True when captured from a Verdict-Nano request (clean base-model prefix strictly before the final token).
+    /// Strictly isolated from normal chat checkpoints and never parked to RAM/disk.
+    bool verdict_only = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
