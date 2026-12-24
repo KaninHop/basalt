@@ -493,6 +493,16 @@ void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
     return p;
 }
 
+void* Mistral5Model::dense_buf(uint64_t bytes, int rank) {
+    const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+    if (rank < 0 || rank >= TpAllReduce::kMaxRanks || !dense_arena_[rank] ||
+        aligned > dense_arena_bytes_[rank] - dense_at_[rank])
+        return nullptr;
+    void* p = dense_arena_[rank] + dense_at_[rank];
+    dense_at_[rank] += aligned;
+    return p;
+}
+
 void* Mistral5Model::device_buf_on(int rank, uint64_t bytes) {
     if (rank == 0) return device_buf(bytes);
     int prev = 0;
@@ -517,7 +527,7 @@ float* Mistral5Model::small_on(int rank, const std::string& name, uint64_t float
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf_on(rank, t->bytes);
+    void* p = dense_buf(t->bytes, rank);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -539,7 +549,7 @@ float* Mistral5Model::small_slice_on(int rank, const std::string& name, uint64_t
         err = name + " slice invalid";
         return nullptr;
     }
-    void* p = device_buf_on(rank, floats * 4);
+    void* p = dense_buf(floats * 4, rank);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -562,7 +572,7 @@ bool Mistral5Model::mx8_row_slice_on(int rank, const std::string& name, int64_t 
         return false;
     }
     const uint64_t row_b = mx8_bytes(1, K);
-    void* p = device_buf_on(rank, (uint64_t) rows * row_b);
+    void* p = dense_buf((uint64_t) rows * row_b, rank);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -591,7 +601,7 @@ bool Mistral5Model::mx8_col_shard_n(const std::string& name, int64_t rows, int64
     const uint64_t part_b = mx8_bytes(rows, part_K);
     ColShard cs{t->offset, rows, full_K, {}};
     for (int r = 0; r < N; ++r) {
-        void* p = device_buf_on(r, part_b);
+        void* p = dense_buf(part_b, r);
         if (!p) {
             err = "out of device memory column-sharding " + name;
             return false;
@@ -617,7 +627,7 @@ bool Mistral5Model::bf16_col_shard_n(const std::string& name, int64_t rows, int6
     const uint64_t part_b = (uint64_t) rows * (uint64_t) part_K * 2;
     ColShard cs{t->offset, rows, full_K, {}, true};
     for (int r = 0; r < N; ++r) {
-        void* p = device_buf_on(r, part_b);
+        void* p = dense_buf(part_b, r);
         if (!p) {
             err = "out of device memory column-sharding " + name;
             return false;
@@ -662,7 +672,7 @@ bool Mistral5Model::gdp_tp_n(const std::string& b, core::LoadPlan& reads, int fi
     for (int r = 0; r < N; ++r) {
         GdpWeights& d = bw[r]->gdp;
         // gdp_in: 4 head-major slices [Q_r | K_r | V_r | gate_r]
-        void* pin = device_buf_on(r, (uint64_t) in_rows_h * row_b);
+        void* pin = dense_buf((uint64_t) in_rows_h * row_b, r);
         if (!pin) {
             err = "out of device memory loading " + b + "gdp_in";
             return false;
@@ -686,7 +696,7 @@ bool Mistral5Model::gdp_tp_n(const std::string& b, core::LoadPlan& reads, int fi
         // gdp_ab: [decay_r (hh) | betas_r (hh * n)] x E (BF16)
         const uint64_t ab_row_b = (uint64_t) E * 2;
         const int64_t ab_rows_h = (int64_t) hh * (1 + gs.n);
-        void* pab = device_buf_on(r, (uint64_t) ab_rows_h * ab_row_b);
+        void* pab = dense_buf((uint64_t) ab_rows_h * ab_row_b, r);
         if (!pab) {
             err = "out of device memory loading " + b + "gdp_ab";
             return false;
@@ -712,7 +722,7 @@ bool Mistral5Model::gdp_tp_n(const std::string& b, core::LoadPlan& reads, int fi
 
         // gdp_conv: [Q_r | K_r | V_r] x gs.conv (F32)
         const uint64_t cv_row_b = (uint64_t) gs.conv * 4;
-        void* pcv = device_buf_on(r, (uint64_t) (qh + kh + vh) * cv_row_b);
+        void* pcv = dense_buf((uint64_t) (qh + kh + vh) * cv_row_b, r);
         if (!pcv) {
             err = "out of device memory loading " + b + "gdp_conv";
             return false;
@@ -759,7 +769,7 @@ bool Mistral5Model::sdsa_tp_w(const std::string& b, core::LoadPlan& reads, int f
     for (int r = 0; r < N; ++r) {
         SdsaWeights& w = *sw[r];
         // attn_qkv: [Q_r (qh) | K (head_dim) | V (head_dim)] x E (MXFP8)
-        void* pqkv = device_buf_on(r, (uint64_t) (qh + kv_rows) * row_b);
+        void* pqkv = dense_buf((uint64_t) (qh + kv_rows) * row_b, r);
         if (!pqkv) {
             err = "out of device memory loading " + b + "attn_qkv";
             return false;
@@ -783,7 +793,7 @@ bool Mistral5Model::sdsa_tp_w(const std::string& b, core::LoadPlan& reads, int f
 
         if (!mx8_row_slice_on(r, b + "idx_q", iq_full, r * iqh, iqh, E, reads, file, w.idx_q, err)) return false;
 
-        void* pkw = device_buf_on(r, tkw->bytes);
+        void* pkw = dense_buf(tkw->bytes, r);
         if (!pkw) {
             err = "out of device memory loading " + b + "idx_kw";
             return false;
@@ -865,7 +875,7 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes, 0);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -887,7 +897,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes, 0);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -911,7 +921,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes, 0);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -1060,6 +1070,140 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
     tp_head_sharded_ = (tp_size_ > 1) && (!want_mtp || draft_vocab_file() != "none");
+    const char* tpm_env = std::getenv("MISTRAL5_TP_MTP");
+    tp_mtp_sharded_ = want_mtp && tp_size_ > 1 && tp_sdsa_sharded_ && !(tpm_env && std::strcmp(tpm_env, "0") == 0);
+    tp_dhead_sharded_ = false;
+    // Pack dense weights into one 256-byte-aligned arena per rank to avoid per-tensor 2 MiB CUDA allocation rounding.
+    {
+        auto align256 = [](uint64_t b) { return (b + 255) & ~uint64_t(255); };
+        for (int r = 0; r < TpAllReduce::kMaxRanks; ++r) {
+            dense_arena_[r] = nullptr;
+            dense_arena_bytes_[r] = 0;
+            dense_at_[r] = 0;
+        }
+        if (tp_size_ == 1) {
+            std::string missing;
+            dense_arena_bytes_[0] = dense_weight_bytes(pack_, want_mtp, missing);
+            if (!missing.empty()) return fail(missing + " is missing");
+        } else {
+            const int N = tp_size_;
+            const int64_t LT = g.n_latent;
+            const int64_t qd = (int64_t) g.n_head * g.head_dim;
+            const int64_t iq_full = (int64_t) g.idx_heads * g.idx_dim;
+            const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
+            const GdpShape& gsa = g.gdp;
+            auto add_r = [&](int r, uint64_t b) { dense_arena_bytes_[r] += align256(b); };
+            auto add_all = [&](uint64_t b) {
+                for (int r = 0; r < N; ++r) add_r(r, b);
+            };
+            auto add_ports_all = [&]() {
+                for (int k = 0; k < 3; ++k) add_all((uint64_t) kStreams * 4);
+            };
+            auto add_sdsa_full_r0 = [&]() {
+                add_r(0, mx8_bytes(qd + 2 * g.head_dim, E));
+                add_r(0, mx8_bytes(E, qd));
+                add_r(0, mx8_bytes(iq_full, E));
+                add_r(0, (uint64_t) kw_rows * (uint64_t) E * 2);
+                add_r(0, (uint64_t) E * 4);
+                add_r(0, (uint64_t) E * 4);
+                add_r(0, (uint64_t) g.idx_dim * 4);
+                add_r(0, (uint64_t) g.idx_dim * 4);
+            };
+            auto add_sdsa_tp = [&]() {
+                const uint64_t row_b = mx8_bytes(1, E);
+                add_all((uint64_t) (qd / N + 2 * g.head_dim) * row_b);
+                add_all((uint64_t) (iq_full / N) * row_b);
+                add_all((uint64_t) kw_rows * (uint64_t) E * 2);
+                add_all((uint64_t) E * 4);
+                add_all((uint64_t) E * 4);
+                add_all((uint64_t) g.idx_dim * 4);
+                add_all((uint64_t) g.idx_dim * 4);
+                add_all(mx8_bytes(E, qd / N));
+            };
+            auto add_moe_tp = [&](const std::string& pfx) -> bool {
+                const TensorRef* up = pack_.find(pfx + "shexp_up");
+                const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+                if (sf <= 0 || sf % (128 * N) != 0) return false;
+                add_r(0, (uint64_t) E * 4);
+                add_r(0, (uint64_t) g.n_expert * 4);
+                add_r(0, (uint64_t) LT * 4);
+                add_r(0, (uint64_t) g.n_expert * (uint64_t) E * 2);
+                add_r(0, (uint64_t) LT * (uint64_t) E * 2);
+                if (tp_lat_up_sharded_) add_all((uint64_t) E * (uint64_t) (LT / N) * 2);
+                else add_r(0, (uint64_t) E * (uint64_t) LT * 2);
+                add_all(mx8_bytes(sf / N, E));
+                add_all(mx8_bytes(E, sf / N));
+                return true;
+            };
+            auto add_moe_full_r0 = [&](const std::string& pfx) -> bool {
+                const TensorRef* up = pack_.find(pfx + "shexp_up");
+                const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+                if (sf <= 0) return false;
+                add_r(0, (uint64_t) E * 4);
+                add_r(0, (uint64_t) g.n_expert * 4);
+                add_r(0, (uint64_t) LT * 4);
+                add_r(0, (uint64_t) g.n_expert * (uint64_t) E * 2);
+                add_r(0, (uint64_t) LT * (uint64_t) E * 2);
+                add_r(0, (uint64_t) E * (uint64_t) LT * 2);
+                add_r(0, mx8_bytes(sf, E));
+                add_r(0, mx8_bytes(E, sf));
+                return true;
+            };
+            if (tp_head_sharded_) add_all(mx8_bytes(V / N, E));
+            else add_r(0, mx8_bytes(V, E));
+            add_all((uint64_t) E * 4);
+            add_all((uint64_t) kStreams * 4);
+            for (const Block& blk : g.blocks) {
+                const std::string pfx = "blk." + std::to_string(blk.layer) + ".";
+                if (blk.kind == Kind::Mlp) {
+                    add_all((uint64_t) E * 4);
+                    add_ports_all();
+                    add_all(mx8_bytes(g.n_ff / N, E));
+                    add_all(mx8_bytes(E, g.n_ff / N));
+                    continue;
+                }
+                add_all((uint64_t) E * 4);
+                add_ports_all();
+                if (blk.kind == Kind::Gdp) {
+                    const uint64_t row_b = mx8_bytes(1, E);
+                    add_all((uint64_t) ((gsa.conv_cols() + gsa.out_cols()) / N) * row_b);
+                    add_all((uint64_t) (gsa.heads / N) * (1 + gsa.n) * (uint64_t) E * 2);
+                    add_all((uint64_t) (gsa.conv_cols() / N) * (uint64_t) gsa.conv * 4);
+                    add_all((uint64_t) (gsa.heads / N) * 4);
+                    add_all((uint64_t) (gsa.heads / N) * 4);
+                    add_all((uint64_t) (gsa.out_cols() / N) * 4);
+                    add_all(mx8_bytes(E, gsa.out_cols() / N));
+                } else {
+                    if (tp_sdsa_sharded_) add_sdsa_tp();
+                    else add_sdsa_full_r0();
+                }
+                if (blk.moe >= 0) {
+                    add_all((uint64_t) E * 4);
+                    add_ports_all();
+                    add_r(0, (uint64_t) kStreams * 4);
+                    if (!add_moe_tp(pfx)) return fail(pfx + "shexp_up shape invalid for TP=" + std::to_string(N));
+                }
+            }
+            if (want_mtp) {
+                if (tp_mtp_sharded_) {
+                    for (int k = 0; k < 5; ++k) add_all((uint64_t) E * 4);
+                    add_all(mx8_bytes(E, 2 * E));
+                    add_sdsa_tp();
+                    if (!add_moe_tp("mtp.")) return fail("mtp.shexp_up shape invalid for TP=" + std::to_string(N));
+                } else {
+                    for (int k = 0; k < 5; ++k) add_r(0, (uint64_t) E * 4);
+                    add_r(0, mx8_bytes(E, 2 * E));
+                    add_sdsa_full_r0();
+                    if (!add_moe_full_r0("mtp.")) return fail("mtp.shexp_up is missing");
+                }
+            }
+        }
+        for (int r = 0; r < tp_size_; ++r) {
+            dense_arena_[r] = static_cast<uint8_t*>(device_buf_on(r, dense_arena_bytes_[r]));
+            if (!dense_arena_[r]) return fail("out of device memory for dense weight arena on rank " + std::to_string(r));
+            dense_at_[r] = 0;
+        }
+    }
     if (tp_head_sharded_) {
         const int64_t vh = V / tp_size_;
         for (int r = 0; r < tp_size_; ++r) {
@@ -1206,11 +1350,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
     }
     // the MTP block: drafts with --spec 2 or more
-    tp_mtp_sharded_ = false;
-    tp_dhead_sharded_ = false;
-    if (g.mtp_layers > 0 && req.spec >= 2) {
-        const char* tpm_env = std::getenv("MISTRAL5_TP_MTP");
-        tp_mtp_sharded_ = tp_size_ > 1 && tp_sdsa_sharded_ && !(tpm_env && std::strcmp(tpm_env, "0") == 0);
+    if (want_mtp) {
         const std::string b = "mtp.";
         if (tp_mtp_sharded_) {
             MtpWeights* mw_arr[TpAllReduce::kMaxRanks] = {};
@@ -1286,6 +1426,27 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+    }
+    for (int r = 0; r < tp_size_; ++r) {
+        if (dense_at_[r] != dense_arena_bytes_[r]) {
+            return fail("dense weight arena size mismatch on rank " + std::to_string(r) + ": used " +
+                        std::to_string(dense_at_[r]) + " of " + std::to_string(dense_arena_bytes_[r]));
+        }
+    }
+    if (tp_size_ > 1) {
+        std::string peers;
+        for (int r = 1; r < tp_size_; ++r) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%s%.1f", r == 1 ? "" : "/", (double) dense_arena_bytes_[r] / 1048576.0);
+            peers += buf;
+        }
+        basalt::log::info("basalt mistral5", "dense weight arena: rank 0 %.1f MiB, peers %s MiB (exact, 256B-aligned)",
+                          (double) dense_arena_bytes_[0] / 1048576.0, peers.c_str());
+    } else {
+        basalt::log::info("basalt mistral5", "dense weight arena: %.1f MiB (exact, 256B-aligned)",
+                          (double) dense_arena_bytes_[0] / 1048576.0);
+    }
+    if (want_mtp) {
         if (!draft_vocab(err)) return fail(err);
         if (!dmap_[0] && tp_mtp_sharded_ && tp_head_sharded_) tp_dhead_sharded_ = true;
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
