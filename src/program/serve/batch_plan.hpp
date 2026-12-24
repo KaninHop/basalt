@@ -593,10 +593,13 @@ inline int mixed_prefill_decode_budget(int env_budget, int64_t max_read_pos, int
 struct PrefillPacer {
     double ms_per_row = 0;
     bool concurrent = false;
+    int last_rows = 0;
+    static constexpr double overlap_target_ms = 144.0;
 
     void observe(int rows, double ms, bool overlapped = false) {
         if (rows < 128 || !(ms > 0)) return;
         concurrent = overlapped;
+        last_rows = rows;
         const double sample = ms / rows;
         ms_per_row = ms_per_row > 0 ? 0.75 * ms_per_row + 0.25 * sample : sample;
     }
@@ -605,7 +608,10 @@ struct PrefillPacer {
         if (!(ms_per_row > 0)) return initial;
         const int ceiling = std::min(1024, initial * 2);
         // With a live second lane, generation can advance inside the chunk.
-        const double target = std::min<double>(ceiling, (concurrent ? 135.0 : 90.0) / ms_per_row);
+        const double target = std::min<double>(ceiling, (concurrent ? overlap_target_ms : 90.0) / ms_per_row);
+        // Avoid alternating GEMM shapes when the measured rate straddles a rounding boundary.
+        if (concurrent && last_rows <= ceiling && last_rows % 64 == 0 && std::abs(target - last_rows) <= 48)
+            return last_rows;
         return std::clamp(64 * (int) (target / 64 + 0.5), 128, ceiling);
     }
 };
@@ -614,7 +620,7 @@ struct PrefillPacer {
 // elapsed time also charges the prompt work it waited for. Bound catch-up to protect reads.
 inline double remaining_decode_credit(double budget, double chunk_ms, double elapsed, double standalone) {
     if (!(standalone > 0)) return std::max(0.0, budget - elapsed);
-    return std::clamp(budget - std::min(elapsed, standalone), 0.0, 0.15 * chunk_ms);
+    return std::clamp(budget - std::min(elapsed, standalone), 0.0, 0.20 * chunk_ms);
 }
 
 struct RaggedSlotInfo {

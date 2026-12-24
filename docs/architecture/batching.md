@@ -86,19 +86,28 @@ first decode window holds it whole, its rows before the last forced and the last
 A model that supports ragged prefill advertises its row and lane limits. The scheduler packs reading slots up to
 their next checkpoint and keeps ready decoders separate. With decoding active it estimates milliseconds per row
 separately for ordinary chat, long-context chat and Verdict. Each estimate uses the latest substantial chunks to
-aim for about 90 ms of work, or 135 ms during overlap, in multiples of 64 rows. Short tails leave the estimate alone. A fixed mixed row
-budget overrides the estimate. Reproducible runs use the fixed planner.
+aim for about 90 ms of work, or 144 ms during overlap, in multiples of 64 rows. Short tails leave the estimate alone.
+During overlap the planner keeps the previous aligned chunk size if it is within 48 rows of the target and fits the
+current limit. This keeps small timing changes from switching matrix shapes every round. A fixed mixed row budget
+overrides the estimate. Reproducible runs use the fixed planner.
 
 The first prefill request can carry a synchronous `decode_beside` callback. Only the serving thread calls it, and
 only for decoders whose next verify and draft can run without growing the KV allocation. Completed slots leave the
 set immediately. The scheduler charges concurrent windows at their measured standalone cost and bounds any
-extra burst to 15% of the chunk time. Admission runs again after the chunk.
+extra burst to 20% of the chunk time. After 100 ms of concurrent decoding it lets the current window finish and
+waits for the prompt. Admission runs again after the chunk.
 
 Mistral 5 with sharded TP caches can give the prompt to a worker with separate streams, collectives, staging and
 scratch. Each rank waits for setup on the main stream and signals completion before that stream reads prompt
 outputs for draft history. Concurrent decode dispatches each peer layer after the send event and joins it before
 the merge, so a wait for a future layer cannot block prompt collectives. If the lane is unavailable or expert placement could change, the same planner interleaves
 prefill and decode. Verdict uses the same prompt path and scores the final row without building draft history.
+
+With multiple slots and GPU-resident experts, Mistral 5 initializes the second lane and loads its peer prompt
+kernels before serving. It releases the temporary prompt workspace after warm-up. Peer decode runs at high
+stream priority so it can advance between waves of prompt kernels. With peer experts the experimental
+`MISTRAL5_TP_GRAPH` and `MISTRAL5_TP_BATCH_GRAPH` overrides fall back to eager TP decode. A separate peer
+chain needs sends from the active window and can be stranded by a failed graph capture.
 
 ## Shared code and what a model provides
 

@@ -193,6 +193,8 @@ public:
     // Phase 1/2 Tensor Parallelism (MISTRAL5_TP=2|4): shards 32 GDP, 4 Dense MLP, 28 Shared Experts, Vocab-Parallel LM Head,
     // and (Phase 2, unless MISTRAL5_TP_SPLIT_KV=0) 8 SDSA layers with Split-KV (pos % N == r); MTP block stays on rank 0.
     int tp_size() const { return tp_size_; }
+    bool tp_solo_graph() const { return tp_solo_graph_; }
+    bool tp_batch_graph() const { return tp_batch_graph_; }
     int tp_dev(int r) const { return tp_dev_[r]; }
     bool tp_head_sharded() const { return tp_head_sharded_; }
     bool tp_sdsa_sharded() const { return tp_sdsa_sharded_; }
@@ -385,6 +387,7 @@ private:
     int tp_dev_[TpAllReduce::kMaxRanks] = {0, -1, -1, -1};
     bool tp_head_sharded_ = false;
     bool tp_sdsa_sharded_ = false;
+    bool tp_solo_graph_ = false, tp_batch_graph_ = false;
     bool tp_mtp_sharded_ = false;
     bool tp_dhead_sharded_ = false;
     bool tp_lat_up_sharded_ = false;

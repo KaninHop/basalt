@@ -895,6 +895,18 @@ bool Mistral5Model::shared_init(std::string& err) {
     // On one card let the mixer's short kernels run between waves of the routed products.
     // A peer tier keeps the side stream at high priority for its handoffs.
     const bool peer = experts_->peer();
+    if (tp_size_ > 1) {
+        // The independent peer chain waits for sends from the window. Capturing that
+        // window can invalidate the capture and strand the peer before any send runs.
+        const char* solo = std::getenv("MISTRAL5_TP_GRAPH");
+        const char* batch = std::getenv("MISTRAL5_TP_BATCH_GRAPH");
+        tp_solo_graph_ = solo && std::atoi(solo);
+        tp_batch_graph_ = batch && std::atoi(batch);
+        if (peer && (tp_solo_graph_ || tp_batch_graph_)) {
+            basalt::log::warn("basalt mistral5", "TP decode graphs unavailable with peer experts, using eager decode");
+            tp_solo_graph_ = tp_batch_graph_ = false;
+        }
+    }
     // Let short decode kernels run between waves of the extra prompt lane.
     const bool mixed = tp_sdsa_sharded_ && slots_ > 1 && prefill_streams_config() > 1;
     if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, peer && !mixed ? 0 : prio_greatest) != cudaSuccess ||

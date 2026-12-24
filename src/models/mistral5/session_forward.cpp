@@ -19,7 +19,8 @@
 #include "models/mistral5/verdict.hpp"
 
 #include <cmath>
-#include <cstdio>
+#include <iomanip>
+#include <sstream>
 #include <cstdlib>
 #include <utility>
 #include <vector>
@@ -87,14 +88,6 @@ void scatter_rows_f32_inplace(float* buf, const std::vector<int>& rows, int64_t 
                             (size_t) width * sizeof(float), cudaMemcpyDeviceToDevice, st);
         }
     }
-}
-
-bool tp_graph_enabled() {
-    static const bool v = []() {
-        const char* e = std::getenv("MISTRAL5_TP_GRAPH");
-        return e && std::atoi(e) != 0;
-    }();
-    return v;
 }
 
 bool tp_overlap_sh() {
@@ -199,21 +192,21 @@ struct TpChunkProf {
             "sdsa_qkv_ag", "sdsa_score_topk", "sdsa_merge", "sdsa_attend_lse", "sdsa_out_gemm", "sdsa_out_ar",
             "moe_route", "shared_exp", "moe_wait_finish", "moe_ar", "head"
         };
-        std::fprintf(stderr, "TP_PROF chunk rows=%d keys=%lld total=%.1fms", rows, (long long) keys, (double) tot_ms);
-        for (int i = 0; i < kTpPhaseCount; ++i) {
-            if (ms[i] > 0.0) std::fprintf(stderr, " | %s=%.1f", kNames[i], ms[i]);
-        }
-        std::fprintf(stderr, "\n");
+        std::ostringstream profile;
+        profile << std::fixed << std::setprecision(1) << "TP_PROF chunk rows=" << rows << " keys=" << keys
+                << " total=" << tot_ms << "ms";
+        for (int i = 0; i < kTpPhaseCount; ++i)
+            if (ms[i] > 0.0) profile << " | " << kNames[i] << "=" << ms[i];
+        basalt::log::info("basalt mistral5", "%s", profile.str().c_str());
         if (ar_gdp.calls || ar_sdsa.calls || ar_moe.calls) {
-            std::fprintf(stderr,
+            basalt::log::info("basalt mistral5",
                          "TP_PROF_AR gdp(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)"
                          " sdsa(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)"
-                         " moe(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)\n",
+                         " moe(n=%d wld=%.1f pk=%.1f rw0=%.1f rs=%.1f ag=%.1f unp=%.1f)",
                          ar_gdp.calls, ar_gdp.wait_ldone_ms, ar_gdp.pack_ms, ar_gdp.rs_wait0_ms, ar_gdp.rs_body_ms, ar_gdp.ag_body_ms, ar_gdp.unpack_ms,
                          ar_sdsa.calls, ar_sdsa.wait_ldone_ms, ar_sdsa.pack_ms, ar_sdsa.rs_wait0_ms, ar_sdsa.rs_body_ms, ar_sdsa.ag_body_ms, ar_sdsa.unpack_ms,
                          ar_moe.calls, ar_moe.wait_ldone_ms, ar_moe.pack_ms, ar_moe.rs_wait0_ms, ar_moe.rs_body_ms, ar_moe.ag_body_ms, ar_moe.unpack_ms);
         }
-        std::fflush(stderr);
         active = false;
     }
 };
@@ -233,7 +226,7 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
     const int N = m_.tp_size();
-    if (N > 1 && &w == &w_ && tp_graph_enabled()) {
+    if (N > 1 && &w == &w_ && m_.tp_solo_graph()) {
         void* vst[TpAllReduce::kMaxRanks] = {stream_};
         const bool copy_tok = m_.embedding_host();
         const bool copy_pos = m_.tp_sdsa_sharded();
@@ -278,7 +271,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             const int E = g_.n_embd;
             const int slot = (int) ((stage_n_ - 1) % kStage);
             const int32_t* io_src = io_h_ + (size_t) slot * 2 * kRows;
-            if (!embeds && !verdict_on_ && tp_graph_enabled()) {
+            if (!embeds && !verdict_on_ && m_.tp_solo_graph()) {
                 const auto launch_tp_solo = [&](bool graph_wrap) {
                     void* vst[TpAllReduce::kMaxRanks] = {stream_};
                     for (int r = 1; r < N; ++r) vst[r] = m_.tp_stream(r);

@@ -145,14 +145,21 @@ __global__ void add_f32_q8_16_kernel(const float* __restrict__ local, const floa
     if (lane == 0) out_s[blk] = hs;
 }
 
-__global__ void unpack_q8_16_to_f32_kernel(const int8_t* __restrict__ src_q, const __half* __restrict__ src_s,
-                                           float* __restrict__ out, int64_t n_blocks) {
-    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t blk = tid >> 4;
-    if (blk >= n_blocks) return;
-    const int lane = (int) (tid & 15);
-    const int64_t idx = (blk << 4) + lane;
-    out[idx] = (float) src_q[idx] * __half2float(src_s[blk]);
+// One grid per rank. Each y slice has its own Q8 payload followed by its scales.
+// Pass the actual boundaries because the last 128-element groups may split unevenly.
+struct RingChunks {
+    int offset[TpAllReduce::kMaxRanks + 1];
+};
+
+__global__ void unpack_q8_16_to_f32_kernel(const uint8_t* __restrict__ src, float* __restrict__ out, RingChunks chunks) {
+    const int c = blockIdx.y;
+    const int start = chunks.offset[c];
+    const int count = chunks.offset[c + 1] - start;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto* q = reinterpret_cast<const int8_t*>(src + start + start / 8);
+    const auto* scales = reinterpret_cast<const __half*>(q + count);
+    out[start + i] = (float) q[i] * __half2float(scales[i >> 4]);
 }
 
 struct TablePtrs {
@@ -571,7 +578,6 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_recv_[r]) + bo, dev_[r],
                                         reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
                                         (size_t) cbytes, st);
-                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
                 }
                 for (int r = 0; r < N; ++r) {
                     const int c = (r - 1 - s + 2 * N) % N;
@@ -609,7 +615,6 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                     cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(large_send_[r]) + bo, dev_[r],
                                         reinterpret_cast<uint8_t*>(large_send_[src_r]) + bo, dev_[src_r],
                                         (size_t) cbytes, st);
-                    cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
                 }
                 for (int r = 0; r < N; ++r) {
                     cudaSetDevice(dev_[r]);
@@ -622,20 +627,15 @@ void TpAllReduce::allreduce_ring(const float* const* local, const float* const* 
                 cudaEventRecord((cudaEvent_t) rec.ev[5], (cudaStream_t) eff_st[0]);
             }
 
-            // Unpack all Q8-16 chunks into FP32 out[r] + off.
+            RingChunks chunks{};
+            for (int c = 0; c <= N; ++c) chunks.offset[c] = (int) c_off[c];
+            const unsigned max_count = (unsigned) ((len / 128 + N - 1) / N) * 128;
+            const dim3 grid((max_count + 255) / 256, N);
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(dev_[r]);
                 const cudaStream_t st = (cudaStream_t) eff_st[r];
-                uint8_t* sbase = reinterpret_cast<uint8_t*>(large_send_[r]);
-                for (int c = 0; c < N; ++c) {
-                    const int64_t co = c_off[c], clen = c_off[c + 1] - co;
-                    if (clen <= 0) continue;
-                    const int64_t cblks = clen >> 4;
-                    const unsigned blocks = (unsigned) ((cblks + 15) / 16);
-                    unpack_q8_16_to_f32_kernel<<<blocks, 256, 0, st>>>(
-                        reinterpret_cast<const int8_t*>(sbase + b_off[c]),
-                        reinterpret_cast<const __half*>(sbase + b_off[c] + clen), out[r] + off + co, cblks);
-                }
+                unpack_q8_16_to_f32_kernel<<<grid, 256, 0, st>>>(
+                    reinterpret_cast<const uint8_t*>(large_send_[r]), out[r] + off, chunks);
                 cudaEventRecord((cudaEvent_t) ev_ldone_[r], st);
                 if (do_prof && r == 0) {
                     rec.ev[6] = prof_take_ev();

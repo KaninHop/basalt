@@ -1760,6 +1760,20 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+
+    // Open the second lane and load peer prompt kernels before accepting traffic. Release
+    // the temporary workspaces so a decode-only workload still has the full KV budget.
+    const int lanes = prefill_streams_config();
+    if (tp_sdsa_sharded_ && slots_ > 1 && lanes > 1 && !vram_loan() && !tier_->lent_bytes() &&
+        tier_->main_card_homes() + tier_->peer_homes() == geo().n_expert) {
+        const int cap = prefill_stream_chunk_config(lanes);
+        if (auto* lane = ensure_prefill_lane(1, cap, err)) {
+            bool windows = false;
+            if (!lane->prompt->begin(lane->st[0], std::min(512, cap), windows, err) ||
+                !lane->prompt->end(lane->st[0], err))
+                return {model::Status::Error, "mistral5: " + err};
+        }
+    }
     return {};
 }
 
@@ -1804,7 +1818,6 @@ PrefillLane* Mistral5Model::ensure_prefill_lane(int lane_idx, int max_chunk, std
             pl.destroy();
             return nullptr;
         }
-        basalt::log::info("basalt mistral5", "parallel prefill lane %d ready (max_chunk=%d)", lane_idx, max_chunk);
     }
     return &pl;
 }

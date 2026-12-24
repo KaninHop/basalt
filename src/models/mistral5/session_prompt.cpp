@@ -517,9 +517,8 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         // Prompt tables pin the expert homes, including staged RAM weights. File refills and
         // loans can change their backing, so keep those on the interleaved path.
         auto* tier = m_.tier();
-        const char* graphs = std::getenv("MISTRAL5_TP_GRAPH");
         const bool try_beside = reqs[0].decode_beside && max_lanes > 1 && wave_bins.size() == 1 &&
-            next_wave.empty() && (!graphs || !std::atoi(graphs)) && !m_.vram_loan() && !tier->lent_bytes() &&
+            next_wave.empty() && !m_.tp_solo_graph() && !m_.tp_batch_graph() && !m_.vram_loan() && !tier->lent_bytes() &&
             tier->main_card_homes() > 0 && !tier->reads_open() && !tier->closed_wanted(0);
         for (size_t p = try_beside ? 0 : 1; p < wave_bins.size(); ++p) {
             const int lane = p == 0 ? 1 : (int) p;

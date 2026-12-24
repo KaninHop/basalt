@@ -836,9 +836,15 @@ int run_batch_plan_test() {
         check(pace.limit(1024) == 128, "mixed prefill bounds stalls");
         PrefillPacer beside;
         beside.observe(512, 90, true);
-        check(beside.limit(512) == 768, "mixed prefill allows a longer chunk while generation advances");
+        check(beside.limit(512) == 832, "mixed prefill allows a longer chunk while generation advances");
+        PrefillPacer stable;
+        stable.observe(768, 137, true);
+        check(stable.limit(512) == 768 && stable.limit(256) == 512,
+              "overlap holds a near-target chunk without exceeding the context ceiling");
+        stable.observe(768, 240, true);
+        check(stable.limit(512) < 768, "overlap reacts to a sustained change in row cost");
         using basalt::program::serve::remaining_decode_credit;
-        check(remaining_decode_credit(50, 100, 90, 20) == 15 && remaining_decode_credit(30, 100, 80, 25) == 5 &&
+        check(remaining_decode_credit(50, 100, 90, 20) == 20 && remaining_decode_credit(30, 100, 80, 25) == 5 &&
                   remaining_decode_credit(10, 100, 80, 20) == 0 && remaining_decode_credit(50, 100, 70, 0) == 0,
               "overlap charges independent decoder cost and bounds catch-up");
         PrefillPacer fast;
