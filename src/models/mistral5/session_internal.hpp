@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/verdict.hpp"
 
 #include <cuda_runtime.h>
 
@@ -223,6 +224,10 @@ struct BatchScratch {
     float* verdict_r38 = nullptr;                    // rank 0: [kBatchCap * 3 * E]
     float* verdict_gn[TpAllReduce::kMaxRanks] = {};  // [kBatchCap * (out_cols / tp_size)]
     float* verdict_tmp[TpAllReduce::kMaxRanks] = {}; // [kBatchCap * 64]
+    float* verdict_logits = nullptr;                 // rank 0 device: [max(kBatchCap, verify_rows) * kVerdictLetters]
+    float* verdict_logits_h = nullptr;               // pinned portable: [max(kBatchCap, verify_rows) * kVerdictLetters]
+    int32_t* verdict_picks = nullptr;                // rank 0 device: [max(kBatchCap, verify_rows)]
+    int32_t* verdict_picks_h = nullptr;              // pinned portable: [max(kBatchCap, verify_rows)]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
@@ -317,6 +322,8 @@ public:
     void set_control_vector(bool on) override { dwm_on_ = on; }
     void set_verdict(bool on) override {
         verdict_on_ = on;
+        verdict_compact_ = false;
+        verdict_compact_row_ = -1;
         if (on) mtp_next_ = -1;
     }
     bool has_verdict() const override { return m_.verdict_loaded(); }
@@ -473,6 +480,7 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
+    bool materialize_verdict_logits(std::string& err);
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
@@ -675,6 +683,8 @@ private:
     bool batch_dwm_any_ = false;
     bool batch_dwm_all_ = false;
     bool verdict_on_ = false;
+    bool verdict_compact_ = false;
+    int verdict_compact_row_ = -1;
     bool batch_verdict_any_ = false;
     bool batch_verdict_all_ = false;
     bool ragged_prompt_ = false;

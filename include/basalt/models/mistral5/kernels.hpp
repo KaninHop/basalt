@@ -95,6 +95,13 @@ void verdict_lora_b_add(const float* tmp, const float* B, int rows, int out_dim,
 /// Masks every logit in active rows to -1e30f, then writes `dot(head[i], hn[r])` to `logits[r * V + letters[i]]`.
 void verdict_head_replace(const float* hn, const float* head, const int32_t* letters, int n_letters, int rows, int E,
                           int V, float* logits, const uint8_t* mask, void* stream);
+/// Compact Verdict-Nano head: computes only the `n_letters` (7) FP32 letter logits per row into
+/// `out_scores [rows][n_letters]` and writes the greedy argmax letter token ID into `out_picks [rows]`.
+void verdict_head_compact(const float* hn, const float* head, const int32_t* letters, int n_letters, int rows, int E,
+                          float* out_scores, int32_t* out_picks, const uint8_t* mask, void* stream);
+/// Lazily expands a single row's `n_letters` compact scores into a full `V`-vocab logits vector (`-1e30f` elsewhere).
+void verdict_expand_logits(const float* scores, const int32_t* letters, int n_letters, int V, float* logits,
+                           void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

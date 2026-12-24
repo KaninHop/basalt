@@ -1015,8 +1015,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (head > 0) {
             if (verdict_all) {
                 const VerdictRankWeights& vr = m_.verdict().rank[0];
-                verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
-                                     m_.batch().logits, nullptr, stream_);
+                BatchScratch& bs = m_.batch();
+                verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
+                                     bs.verdict_picks, nullptr, stream_);
+                cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                                (size_t) rows * kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks,
+                                (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             } else {
                 std::vector<int> nv_rows;
                 nv_rows.reserve((size_t) rows);
@@ -1038,8 +1043,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];
-                    verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
-                                         m_.batch().logits, vmask0, stream_);
+                    BatchScratch& bs = m_.batch();
+                    bool compact_ok = true;
+                    for (const Seg& sg : segs_)
+                        if (sg.s->verdict_on_ && sg.head != 1) { compact_ok = false; break; }
+                    if (compact_ok) {
+                        verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
+                                             bs.verdict_picks, vmask0, stream_);
+                        cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                                        (size_t) rows * kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                        cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks,
+                                        (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+                    } else {
+                        verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
+                                             bs.logits, vmask0, stream_);
+                    }
                 }
             }
         }
@@ -1049,10 +1067,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const float* x = hn + (size_t) (rows - head) * E;
     if (verdict_all) {
         const VerdictRankWeights& vr = m_.verdict().rank[0];
-        verdict_head_replace(x, vr.head, vr.letters, kVerdictLetters, head, E, g_.n_vocab, logits_, nullptr,
-                             stream_);
+        if (head == 1) {
+            BatchScratch& bs = m_.batch();
+            verdict_head_compact(x, vr.head, vr.letters, kVerdictLetters, 1, E, bs.verdict_logits,
+                                 bs.verdict_picks, nullptr, stream_);
+            cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                            (size_t) kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+            verdict_compact_ = true;
+            verdict_compact_row_ = 0;
+        } else {
+            verdict_compact_ = false;
+            verdict_compact_row_ = -1;
+            verdict_head_replace(x, vr.head, vr.letters, kVerdictLetters, head, E, g_.n_vocab, logits_, nullptr,
+                                 stream_);
+        }
         return;
     }
+    verdict_compact_ = false;
+    verdict_compact_row_ = -1;
     if (!vhead) {
         mx8(w, m_.head(), x, head, logits_);
         if (verdict_any) {
@@ -1961,8 +1994,12 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
         if (head > 0) {
             if (verdict_all) {
                 const VerdictRankWeights& vr = m_.verdict().rank[0];
-                verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab, bs.logits,
-                                     nullptr, st[0]);
+                verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
+                                     bs.verdict_picks, nullptr, st[0]);
+                cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                                (size_t) rows * kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, st[0]);
+                cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks,
+                                (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, st[0]);
             } else {
                 std::vector<int> nv_rows;
                 nv_rows.reserve((size_t) rows);
@@ -2006,8 +2043,20 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 }
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];
-                    verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab, bs.logits,
-                                         vmask_of(0), st[0]);
+                    bool compact_ok = true;
+                    for (const Seg& sg : segs)
+                        if (sg.s->verdict_on_ && sg.head != 1) { compact_ok = false; break; }
+                    if (compact_ok) {
+                        verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
+                                             bs.verdict_picks, vmask_of(0), st[0]);
+                        cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                                        (size_t) rows * kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, st[0]);
+                        cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks,
+                                        (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, st[0]);
+                    } else {
+                        verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab, bs.logits,
+                                             vmask_of(0), st[0]);
+                    }
                 }
             }
         }
@@ -2021,9 +2070,23 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
     if (head > 0) {
         if (verdict_all) {
             const VerdictRankWeights& vr = m_.verdict().rank[0];
-            verdict_head_replace(w.hn + (size_t) (rows - head) * E, vr.head, vr.letters, kVerdictLetters, head, E,
-                                 g_.n_vocab, logits_, nullptr, st[0]);
+            if (head == 1) {
+                verdict_head_compact(w.hn + (size_t) (rows - 1) * E, vr.head, vr.letters, kVerdictLetters, 1, E,
+                                     bs.verdict_logits, bs.verdict_picks, nullptr, st[0]);
+                cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
+                                (size_t) kVerdictLetters * sizeof(float), cudaMemcpyDeviceToHost, st[0]);
+                cudaMemcpyAsync(bs.verdict_picks_h, bs.verdict_picks, sizeof(int32_t), cudaMemcpyDeviceToHost, st[0]);
+                verdict_compact_ = true;
+                verdict_compact_row_ = 0;
+            } else {
+                verdict_compact_ = false;
+                verdict_compact_row_ = -1;
+                verdict_head_replace(w.hn + (size_t) (rows - head) * E, vr.head, vr.letters, kVerdictLetters, head, E,
+                                     g_.n_vocab, logits_, nullptr, st[0]);
+            }
         } else {
+            verdict_compact_ = false;
+            verdict_compact_row_ = -1;
             if (m_.tp_head_sharded()) {
                 const float* lg_cp[TpAllReduce::kMaxRanks] = {};
                 const size_t hoff = (size_t) (rows - head) * E;
@@ -2057,6 +2120,25 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                              bool* compact) {
+    if (verdict_compact_) {
+        const bool greedy_ok = rows == 1 && !draws_.bias() && (r.history == nullptr || r.history_len == 0) &&
+                               (!r.sampling || r.sampling->greedy || r.sampling->temperature <= 0.0f);
+        if (greedy_ok) {
+            bk::SamplerParams sp;
+            if (r.sampling) sp = *r.sampling;
+            else {
+                sp.greedy = true;
+                sp.temperature = 0.f;
+            }
+            sp.counter += (uint64_t) t0;
+            sp.logit_bias = nullptr;
+            sampling_ = sp;
+            history_len_ = 0;
+            if (compact) *compact = false;
+            return m_.batch().verdict_picks_h + verdict_compact_row_;
+        }
+        if (!materialize_verdict_logits(err)) return nullptr;
+    }
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;

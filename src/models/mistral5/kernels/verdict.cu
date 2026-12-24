@@ -146,6 +146,53 @@ void verdict_lora_b_add(const float* tmp, const float* B, int rows, int out_dim,
     check_v("verdict_lora_b_add");
 }
 
+__global__ void verdict_head_compact_score_kernel(const float* __restrict__ hn, const float* __restrict__ head, int E,
+                                                  int n_letters, float* __restrict__ out_scores,
+                                                  const uint8_t* __restrict__ mask) {
+    const int i = blockIdx.x;
+    const int row = blockIdx.y;
+    if (mask && !mask[row]) return;
+    const float* hr = hn + (size_t) row * (size_t) E;
+    const float* wr = head + (size_t) i * (size_t) E;
+    float acc = 0.0f;
+    for (int c = threadIdx.x; c < E; c += blockDim.x) {
+        acc += wr[c] * hr[c];
+    }
+    const float dot = block_reduce_sum_256(acc);
+    if (threadIdx.x == 0) {
+        out_scores[(size_t) row * (size_t) n_letters + (size_t) i] = dot;
+    }
+}
+
+__global__ void verdict_head_compact_pick_kernel(const float* __restrict__ scores, const int32_t* __restrict__ letters,
+                                                 int n_letters, int32_t* __restrict__ out_picks,
+                                                 const uint8_t* __restrict__ mask) {
+    const int row = blockIdx.x;
+    if (mask && !mask[row]) return;
+    if (threadIdx.x != 0) return;
+    const float* sc = scores + (size_t) row * (size_t) n_letters;
+    float best_v = sc[0];
+    int32_t best_id = letters[0];
+    for (int i = 1; i < n_letters; ++i) {
+        const float v = sc[i];
+        const int32_t id = letters[i];
+        if (v > best_v || (v == best_v && id < best_id)) {
+            best_v = v;
+            best_id = id;
+        }
+    }
+    out_picks[row] = best_id;
+}
+
+__global__ void verdict_expand_scatter_kernel(const float* __restrict__ scores, const int32_t* __restrict__ letters,
+                                              int n_letters, int V, float* __restrict__ logits) {
+    const int i = threadIdx.x;
+    if (i < n_letters) {
+        const int32_t id = letters[i];
+        if (id >= 0 && id < V) logits[id] = scores[i];
+    }
+}
+
 void verdict_head_replace(const float* hn, const float* head, const int32_t* letters, int n_letters, int rows, int E,
                           int V, float* logits, const uint8_t* mask, void* stream) {
     if (rows <= 0 || n_letters <= 0 || E <= 0 || V <= 0) return;
@@ -154,6 +201,27 @@ void verdict_head_replace(const float* hn, const float* head, const int32_t* let
     verdict_head_score_kernel<<<dim3(n_letters, rows), 256, 0, (cudaStream_t) stream>>>(hn, head, letters, E, V, logits,
                                                                                          mask);
     check_v("verdict_head_replace");
+}
+
+void verdict_head_compact(const float* hn, const float* head, const int32_t* letters, int n_letters, int rows, int E,
+                          float* out_scores, int32_t* out_picks, const uint8_t* mask, void* stream) {
+    if (rows <= 0 || n_letters <= 0 || E <= 0) return;
+    verdict_head_compact_score_kernel<<<dim3(n_letters, rows), 256, 0, (cudaStream_t) stream>>>(
+        hn, head, E, n_letters, out_scores, mask);
+    if (out_picks) {
+        verdict_head_compact_pick_kernel<<<rows, 32, 0, (cudaStream_t) stream>>>(
+            out_scores, letters, n_letters, out_picks, mask);
+    }
+    check_v("verdict_head_compact");
+}
+
+void verdict_expand_logits(const float* scores, const int32_t* letters, int n_letters, int V, float* logits,
+                           void* stream) {
+    if (n_letters <= 0 || V <= 0) return;
+    const int grid_x = (V + 255) / 256;
+    verdict_head_mask_kernel<<<dim3(grid_x, 1), 256, 0, (cudaStream_t) stream>>>(V, logits, nullptr);
+    verdict_expand_scatter_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(scores, letters, n_letters, V, logits);
+    check_v("verdict_expand_logits");
 }
 
 }  // namespace basalt::models::mistral5

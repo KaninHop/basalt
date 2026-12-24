@@ -149,10 +149,17 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
-        if (last && r.logits &&
-            core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
-                              cudaMemcpyDeviceToHost) != cudaSuccess)
-            return {model::Status::Error, "mistral5: copying the logits failed"};
+        if (last && r.logits) {
+            if (verdict_compact_) {
+                std::fill(r.logits, r.logits + g_.n_vocab, -1e30f);
+                const float* sc = m_.batch().verdict_logits_h + (size_t) verdict_compact_row_ * kVerdictLetters;
+                const int32_t* letters = m_.verdict().letters_h;
+                for (int i = 0; i < kVerdictLetters; ++i) r.logits[letters[i]] = sc[i];
+            } else if (core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+                                         cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return {model::Status::Error, "mistral5: copying the logits failed"};
+            }
+        }
     }
     if (m_.tp2()) {
         if (!tp2_synced) {
@@ -177,10 +184,20 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
+bool Session::materialize_verdict_logits(std::string& err) {
+    if (!verdict_compact_) return true;
+    const VerdictRankWeights& vr = m_.verdict().rank[0];
+    verdict_expand_logits(m_.batch().verdict_logits + (size_t) verdict_compact_row_ * kVerdictLetters,
+                          vr.letters, kVerdictLetters, g_.n_vocab, logits_, stream_);
+    verdict_compact_ = false;
+    verdict_compact_row_ = -1;
+    return check(err);
+}
+
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
-    if (!ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
+    if (!ensure_exact_logits(e) || !materialize_verdict_logits(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
@@ -191,7 +208,38 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
-    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
+    if (verdict_compact_ && row0 == 0 && n == 1 && top <= kVerdictLetters) {
+        const float* sc = m_.batch().verdict_logits_h + (size_t) verdict_compact_row_ * kVerdictLetters;
+        const int32_t* letters = m_.verdict().letters_h;
+        double mx = (double) sc[0];
+        for (int i = 1; i < kVerdictLetters; ++i)
+            if ((double) sc[i] > mx) mx = (double) sc[i];
+        double sum_exp = 0.0;
+        for (int i = 0; i < kVerdictLetters; ++i) sum_exp += std::exp((double) sc[i] - mx);
+        const double lse = mx + std::log(sum_exp);
+        struct Pair {
+            int32_t id;
+            float val;
+        };
+        Pair pairs[kVerdictLetters];
+        double pick_logit = -1e30;
+        for (int i = 0; i < kVerdictLetters; ++i) {
+            pairs[i] = {letters[i], sc[i]};
+            if (letters[i] == picks[0]) pick_logit = (double) sc[i];
+        }
+        std::sort(pairs, pairs + kVerdictLetters, [](const Pair& a, const Pair& b) {
+            return a.val != b.val ? a.val > b.val : a.id < b.id;
+        });
+        out[0] = (float) (pick_logit - lse);
+        out[1] = (float) lse;
+        for (int j = 0; j < top; ++j) {
+            std::memcpy(out + 2 + 2 * j, &pairs[j].id, sizeof(int32_t));
+            out[3 + 2 * j] = (float) ((double) pairs[j].val - lse);
+        }
+        return {};
+    }
+    if (std::string e; !ensure_exact_logits(e) || !materialize_verdict_logits(e))
+        return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
@@ -201,7 +249,15 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
-    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
+    if (verdict_compact_ && row == 0) {
+        std::fill(out, out + g_.n_vocab, -1e30f);
+        const float* sc = m_.batch().verdict_logits_h + (size_t) verdict_compact_row_ * kVerdictLetters;
+        const int32_t* letters = m_.verdict().letters_h;
+        for (int i = 0; i < kVerdictLetters; ++i) out[letters[i]] = sc[i];
+        return {};
+    }
+    if (std::string e; !ensure_exact_logits(e) || !materialize_verdict_logits(e))
+        return {model::Status::Error, "mistral5: " + e};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};

@@ -462,6 +462,10 @@ BatchScratch::~BatchScratch() {
     if (verdict_r38) cudaFree(verdict_r38);
     if (verdict_gn[0]) cudaFree(verdict_gn[0]);
     if (verdict_tmp[0]) cudaFree(verdict_tmp[0]);
+    if (verdict_logits) cudaFree(verdict_logits);
+    if (verdict_logits_h) cudaFreeHost(verdict_logits_h);
+    if (verdict_picks) cudaFree(verdict_picks);
+    if (verdict_picks_h) cudaFreeHost(verdict_picks_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp,
@@ -572,6 +576,19 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
                 }
             }
             cudaSetDevice(prev);
+        }
+    }
+    {
+        const size_t v_cap = (size_t) std::max(kBatchCap, verify_rows);
+        const size_t v_lg_b = v_cap * (size_t) kVerdictLetters * sizeof(float);
+        const size_t v_pk_b = v_cap * sizeof(int32_t);
+        if (cudaMalloc(&b.verdict_logits, v_lg_b) != cudaSuccess ||
+            cudaMalloc(&b.verdict_picks, v_pk_b) != cudaSuccess ||
+            cudaHostAlloc((void**) &b.verdict_logits_h, v_lg_b, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &b.verdict_picks_h, v_pk_b, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot allocate compact Verdict-Nano scoring buffers";
+            return false;
         }
     }
     if (rows <= 0) return true;

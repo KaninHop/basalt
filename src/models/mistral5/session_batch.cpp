@@ -324,8 +324,29 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int h = v.head[i];
     head_rows_ = h;
     head_exact_ = true;
-    if (h == 0) return;
+    if (h == 0) {
+        verdict_compact_ = false;
+        verdict_compact_row_ = -1;
+        return;
+    }
     const size_t V = (size_t) g_.n_vocab;
+    if (verdict_on_ && h == 1) {
+        const int vrow = sg.row0 + sg.rows - 1;
+        if (r.logits) {
+            BatchScratch& bs = m_.batch();
+            verdict_expand_logits(bs.verdict_logits + (size_t) vrow * kVerdictLetters,
+                                  m_.verdict().rank[0].letters, kVerdictLetters, g_.n_vocab, logits_, v.stream);
+            cudaMemcpyAsync(r.logits, logits_, V * 4, cudaMemcpyDeviceToHost, v.stream);
+            verdict_compact_ = false;
+            verdict_compact_row_ = -1;
+        } else {
+            verdict_compact_ = true;
+            verdict_compact_row_ = vrow;
+        }
+        return;
+    }
+    verdict_compact_ = false;
+    verdict_compact_row_ = -1;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
                     cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -344,6 +365,7 @@ bool Session::batch_draw_rows(const model::BatchView& v) {
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (static_cast<Session*>(v.ss[i])->verdict_compact_) return false;
         if (v.head[i] != 1 || sg.rows != 1 || sg.row0 != s0.row0 + i || r.sampling == nullptr ||
             (r.history != nullptr && r.history_len > 0))
             return false;
