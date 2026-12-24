@@ -118,6 +118,62 @@ class AdmissionPriorityTest(unittest.TestCase):
         self.assertEqual(e.reusable_prefix([0, 0, 3000, 0], 6000, "sess_d", variant=e.request_variant({})), 0)
         self.assertEqual(e.reusable_prefix([0, 0, 3000, 0], 6000, "sess_d", variant=derisked_var), 3000)
 
+    def test_pick_slot_respects_variant_compatibility(self):
+        e = ProcessEngine("unused", [], lazy=True)
+        e.batch = 4
+        e.slot_order = [0, 1, 2, 3]
+        e.slot_busy = [False, False, False, False]
+        e.slot_held = [9000, 8000, 0, 0]
+        e.slot_used = [1, 2, 3, 4]
+        e.slot_owner = {}
+        e.slot_variant = [
+            e.request_variant({"derisked": True}),
+            e.request_variant({"derisked": False}),
+            None,
+            None,
+        ]
+        base_var = e.request_variant({"derisked": False})
+        derisked_var = e.request_variant({"derisked": True})
+        self.assertEqual(e.pick_slot([9000, 8000, 0, 0], 10000, variant=base_var), 1)
+        self.assertEqual(e.pick_slot([9000, 8000, 0, 0], 10000, variant=derisked_var), 0)
+        self.assertIsNone(e.slot_choice_note(1, [9000, 8000, 0, 0], 10000, variant=base_var))
+        self.assertEqual(e.pick_slot([9000, 0, 0, 0], 10000, prefer=0, variant=base_var), 2)
+
+    def test_initial_rem_size_credits_available_prefix_flight(self):
+        from types import SimpleNamespace
+        import threading
+        e = ProcessEngine("unused", [], lazy=True)
+        e.batch = 2
+        e.gen = 1
+        e.slot_order = [0, 1]
+        e.slot_busy = [True, False]
+        e.slot_held = [0, 0]
+        e.slot_used = [1, 2]
+        e.slot_epoch = [0, 0]
+        e.slot_owner = {}
+        e.slot_variant = [None, None]
+        e.info = {"prefix_min": 2048}
+        e.alive = lambda: True
+        flight = SimpleNamespace(born=1, available=9000)
+        seen = {}
+        e._hold_prompt = lambda ids, emb=None, expected_gen=None: (1, len(ids), 1)
+        e._begin_prefix = lambda ids, emb, sampling, session, pin, expected_gen=None: ({"handle": 1, "gen": 1, "flight": flight}, len(ids))
+        e._wait_prefix = lambda fl, cancel: (yield from ()) or True
+        e._prefix_release = lambda held: None
+        e._free_prompt = lambda held: None
+        e._release_control = lambda: None
+        e._meet = lambda h, g: ([0, 0], set())
+
+        def capture_take(cancel, rem, held, *args, **kwargs):
+            seen["rem"] = rem
+            if False:
+                yield None
+            return False
+
+        e._take_prefix_control = capture_take
+        list(e._generate_batched([1] * 10000, {"handle": 1, "gen": 1, "flight": flight}, 10000, 16, {}, threading.Event(), None, None, None))
+        self.assertEqual(seen.get("rem"), 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

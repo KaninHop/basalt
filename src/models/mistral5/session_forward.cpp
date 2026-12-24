@@ -1760,12 +1760,11 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 return !(e && e[0] == '0' && e[1] == '\0');
             }();
             const int64_t oc = tgs.out_cols();
-            bool all_conv_ok = tc_on && (tgs.n == 3);
-            for (const Seg& sg : segs)
-                if (sg.rows < tgs.conv - 1) all_conv_ok = false;
-            if (all_conv_ok) {
+            if (tc_on && tgs.n == 3) {
                 const size_t tc_bytes = (size_t) (r == 0 ? w.R : tw[r]->R) * (size_t) cc * sizeof(float);
+                // Pass 1 (before experts_beside_ctx): conv_prompt for TC-eligible segments (>= conv-1 rows).
                 for (const Seg& sg : segs) {
+                    if (sg.rows < tgs.conv - 1) continue;
                     float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
                     float* sg_proj = proj + (size_t) sg.row0 * P;
                     float* sg_ab = ab + (size_t) sg.row0 * lab;
@@ -1773,13 +1772,30 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                                     br.gdp.dt_bias, st[r]);
                 }
                 if (r == 0 && ctx.scan_fork >= 0) experts_beside_ctx();
+                // Pass 2a: run TC scan for all TC-eligible segments first (uses `conv` from offset 0 as scratch).
                 for (const Seg& sg : segs) {
+                    if (sg.rows < tgs.conv - 1) continue;
                     float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
                     const float* sg_proj = proj + (size_t) sg.row0 * P;
                     float* sg_ab = ab + (size_t) sg.row0 * lab;
                     float* sg_go = go + (size_t) sg.row0 * oc;
                     gdp_scan_tc(sg_proj, P, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r], conv, tc_bytes,
                                 false);
+                }
+                // Pass 2b: tiny segments (< conv-1 rows) run after TC scans finish so `conv` is never aliased.
+                for (const Seg& sg : segs) {
+                    if (sg.rows >= tgs.conv - 1) continue;
+                    float* sg_cst = (r == 0 ? sg.s->gconv_ : sg.s->tp_gconv_[r]) + (size_t) br.state * (tgs.conv - 1) * cc;
+                    float* sg_gst = (r == 0 ? sg.s->gs_ : sg.s->tp_gs_[r]) + (size_t) br.state * sf;
+                    const float* sg_proj = proj + (size_t) sg.row0 * P;
+                    float* sg_conv = conv + (size_t) sg.row0 * cc;
+                    float* sg_ab = ab + (size_t) sg.row0 * lab;
+                    float* sg_go = go + (size_t) sg.row0 * oc;
+                    gdp_conv_prep(sg_proj, P, br.gdp.conv, sg_cst, sg.rows, tgs, sg_conv, nullptr, sg_ab, lab, br.gdp.a_log,
+                                  br.gdp.dt_bias, st[r]);
+                    gdp_conv_commit(sg_proj, P, 0, sg_cst, 1, sg.rows, tgs, st[r]);
+                    gdp_gram(sg_conv, cc, sg_ab, lab, sg.rows, tgs, st[r]);
+                    gdp_scan_prompt(sg_conv, cc, sg_ab, lab, sg_gst, sg_gst, sg.rows, tgs, sg_go, st[r]);
                 }
             } else {
                 for (const Seg& sg : segs) {

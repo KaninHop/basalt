@@ -292,5 +292,163 @@ void test_gdp_scan_tc_tp2() {
         std::printf("BENCH gdp_scan_tc solo (R=8192 H=24 ld=18432 scr=33MiB): gram+fp32=%.3f ms tc_v16=%.3f ms (%.2fx) tc_v32=%.3f ms (%.2fx)\n",
                     ms_gram_scan, ms_v16, ms_gram_scan / ms_v16, ms_v32, ms_gram_scan / ms_v32);
     }
+    // TP4 H=6 end-to-end strided parity (conv_prompt + scan_tc vs conv_prep + commit + gram + scan_prompt)
+    // and mixed ragged batch simulation sharing one `conv` buffer in Pass 1 / Pass 2a / Pass 2b order.
+    {
+        m5::GdpShape s{6, 3, 4};
+        const int64_t cc = s.conv_cols(), oc = s.out_cols(), ld = cc + oc;
+        const int64_t ld_ab = (int64_t) s.heads * (1 + 3 + s.rec_n());
+        const size_t st_sz = (size_t) s.heads * m5::kGdpV * m5::kGdpK;
+        const size_t cst_sz = (size_t) (s.conv - 1) * cc;
+        auto make_raw_proj = [&](int rows, std::vector<float>& h_proj, std::vector<float>& h_ab,
+                                 std::vector<float>& h_st, std::vector<float>& h_cst, std::vector<float>& h_conv_w,
+                                 std::vector<float>& h_alog, std::vector<float>& h_dt) {
+            h_proj.assign((size_t) rows * ld, 0.f);
+            h_ab.assign((size_t) rows * ld_ab, 0.f);
+            h_st.assign(st_sz, 0.f);
+            h_cst.assign(cst_sz, 0.f);
+            h_conv_w.assign((size_t) cc * s.conv, 0.f);
+            h_alog.assign((size_t) s.heads, 0.f);
+            h_dt.assign((size_t) s.heads, 0.f);
+            for (float& x : h_proj) x = rng.uni(-0.5f, 0.5f);
+            for (float& x : h_ab) x = rng.uni(-1.0f, 1.0f);
+            for (float& x : h_st) x = rng.uni(-0.1f, 0.1f);
+            for (float& x : h_cst) x = rng.uni(-0.3f, 0.3f);
+            for (float& x : h_conv_w) x = rng.uni(-0.3f, 0.3f);
+            for (int h = 0; h < s.heads; ++h) {
+                h_alog[h] = rng.uni(-2.0f, -0.5f);
+                h_dt[h] = rng.uni(-1.0f, 0.5f);
+            }
+        };
+        const int tp4_rows[] = {3, 15, 16, 17, 63, 64, 65, 256, 1024};
+        for (int rows : tp4_rows) {
+            std::vector<float> h_proj, h_ab, h_st, h_cst, h_cw, h_alog, h_dt;
+            make_raw_proj(rows, h_proj, h_ab, h_st, h_cst, h_cw, h_alog, h_dt);
+            const size_t scr_bytes = (size_t) rows * cc * sizeof(float);
+            const size_t out_sz = (size_t) rows * oc;
+            DBuf<float> d_pr(0, h_proj.size()), d_pt(0, h_proj.size());
+            DBuf<float> d_ar(0, h_ab.size()), d_at(0, h_ab.size());
+            DBuf<float> d_sr(0, st_sz), d_st(0, st_sz);
+            DBuf<float> d_cr(0, cst_sz), d_ct(0, cst_sz);
+            DBuf<float> d_cw(0, h_cw.size()), d_alog(0, h_alog.size()), d_dt(0, h_dt.size());
+            DBuf<float> d_conv_r(0, std::max<size_t>(scr_bytes / sizeof(float), 1));
+            DBuf<float> d_conv_t(0, std::max<size_t>(scr_bytes / sizeof(float), 1));
+            DBuf<float> d_or(0, out_sz), d_ot(0, out_sz);
+            d_pr.up(h_proj); d_pt.up(h_proj); d_ar.up(h_ab); d_at.up(h_ab);
+            d_sr.up(h_st); d_st.up(h_st); d_cr.up(h_cst); d_ct.up(h_cst);
+            d_cw.up(h_cw); d_alog.up(h_alog); d_dt.up(h_dt);
+            // Reference FP32 path
+            m5::gdp_conv_prep(d_pr.p, ld, d_cw.p, d_cr.p, rows, s, d_conv_r.p, nullptr, d_ar.p, ld_ab, d_alog.p, d_dt.p, st);
+            m5::gdp_conv_commit(d_pr.p, ld, 0, d_cr.p, 1, rows, s, st);
+            m5::gdp_gram(d_conv_r.p, cc, d_ar.p, ld_ab, rows, s, st);
+            m5::gdp_scan_prompt(d_conv_r.p, cc, d_ar.p, ld_ab, d_sr.p, d_sr.p, rows, s, d_or.p, st);
+            // TC path (exact production order)
+            m5::gdp_conv_prompt(d_pt.p, ld, d_cw.p, d_ct.p, rows, s, d_conv_t.p, d_at.p, ld_ab, d_alog.p, d_dt.p, st);
+            m5::gdp_scan_tc(d_pt.p, ld, d_at.p, ld_ab, d_st.p, d_st.p, rows, s, d_ot.p, st, d_conv_t.p, scr_bytes, false);
+            CK(cudaStreamSynchronize(st));
+            const auto or_v = d_or.down(), ot_v = d_ot.down(), sr_v = d_sr.down(), st_v = d_st.down();
+            const auto cr_v = d_cr.down(), ct_v = d_ct.down();
+            double ocos = 0, orel = 0, scos = 0, srel = 0;
+            check_rel(or_v, ot_v, ocos, orel);
+            check_rel(sr_v, st_v, scos, srel);
+            const bool cst_eq = std::memcmp(cr_v.data(), ct_v.data(), cst_sz * sizeof(float)) == 0;
+            const bool fin = !any_nonfinite(ot_v) && !any_nonfinite(st_v);
+            const bool ok = fin && cst_eq && ((rows < 64) ? (orel == 0.0 && srel == 0.0)
+                                                          : (ocos > 0.9999 && orel < 1.5e-2 && scos > 0.9999 && srel < 1.5e-2));
+            expect(ok, "gdp_scan_tc TP4 H=6 R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e cst=%d fin=%d)",
+                   rows, ocos, orel, scos, srel, (int) cst_eq, (int) fin);
+        }
+
+        // Mixed ragged batch sharing one `conv` buffer: Pass 1 (TC conv_prompt), Pass 2a (TC scan), Pass 2b (tiny fallback).
+        const int seg_lens[] = {1024, 1024, 2, 1, 63, 64, 65};
+        const int nseg = (int) (sizeof(seg_lens) / sizeof(seg_lens[0]));
+        int total_rows = 0;
+        std::vector<int> row0s(nseg, 0);
+        for (int i = 0; i < nseg; ++i) { row0s[i] = total_rows; total_rows += seg_lens[i]; }
+        std::vector<float> h_proj, h_ab, h_st_dummy, h_cst_dummy, h_cw, h_alog, h_dt;
+        make_raw_proj(total_rows, h_proj, h_ab, h_st_dummy, h_cst_dummy, h_cw, h_alog, h_dt);
+        std::vector<std::vector<float>> h_sts(nseg), h_csts(nseg);
+        for (int i = 0; i < nseg; ++i) {
+            h_sts[i].resize(st_sz); h_csts[i].resize(cst_sz);
+            for (float& x : h_sts[i]) x = rng.uni(-0.1f, 0.1f);
+            for (float& x : h_csts[i]) x = rng.uni(-0.3f, 0.3f);
+        }
+        const size_t conv_bytes = (size_t) total_rows * cc * sizeof(float);
+        DBuf<float> d_pr(0, h_proj.size()), d_pt(0, h_proj.size());
+        DBuf<float> d_ar(0, h_ab.size()), d_at(0, h_ab.size());
+        DBuf<float> d_cw(0, h_cw.size()), d_alog(0, h_alog.size()), d_dt(0, h_dt.size());
+        DBuf<float> d_conv_r(0, (size_t) total_rows * cc), d_conv_t(0, (size_t) total_rows * cc);
+        DBuf<float> d_or(0, (size_t) total_rows * oc), d_ot(0, (size_t) total_rows * oc);
+        d_pr.up(h_proj); d_pt.up(h_proj); d_ar.up(h_ab); d_at.up(h_ab);
+        d_cw.up(h_cw); d_alog.up(h_alog); d_dt.up(h_dt);
+        DBuf<float> d_sr(0, (size_t) nseg * st_sz), d_st(0, (size_t) nseg * st_sz);
+        DBuf<float> d_cr(0, (size_t) nseg * cst_sz), d_ct(0, (size_t) nseg * cst_sz);
+        std::vector<float> flat_st((size_t) nseg * st_sz), flat_cst((size_t) nseg * cst_sz);
+        for (int i = 0; i < nseg; ++i) {
+            std::memcpy(flat_st.data() + (size_t) i * st_sz, h_sts[i].data(), st_sz * sizeof(float));
+            std::memcpy(flat_cst.data() + (size_t) i * cst_sz, h_csts[i].data(), cst_sz * sizeof(float));
+        }
+        d_sr.up(flat_st); d_st.up(flat_st);
+        d_cr.up(flat_cst); d_ct.up(flat_cst);
+        // Independent FP32 reference across all segments
+        for (int i = 0; i < nseg; ++i) {
+            const float* pr = d_pr.p + (size_t) row0s[i] * ld;
+            float* cv = d_conv_r.p + (size_t) row0s[i] * cc;
+            float* abp = d_ar.p + (size_t) row0s[i] * ld_ab;
+            float* outp = d_or.p + (size_t) row0s[i] * oc;
+            m5::gdp_conv_prep(pr, ld, d_cw.p, d_cr.p + (size_t) i * cst_sz, seg_lens[i], s, cv, nullptr, abp, ld_ab,
+                              d_alog.p, d_dt.p, st);
+            m5::gdp_conv_commit(pr, ld, 0, d_cr.p + (size_t) i * cst_sz, 1, seg_lens[i], s, st);
+            m5::gdp_gram(cv, cc, abp, ld_ab, seg_lens[i], s, st);
+            m5::gdp_scan_prompt(cv, cc, abp, ld_ab, d_sr.p + (size_t) i * st_sz, d_sr.p + (size_t) i * st_sz,
+                                seg_lens[i], s, outp, st);
+        }
+        // Production per-segment Pass 1 / Pass 2a / Pass 2b order sharing `d_conv_t`
+        for (int i = 0; i < nseg; ++i) {
+            if (seg_lens[i] < s.conv - 1) continue;
+            m5::gdp_conv_prompt(d_pt.p + (size_t) row0s[i] * ld, ld, d_cw.p, d_ct.p + (size_t) i * cst_sz, seg_lens[i],
+                                s, d_conv_t.p, d_at.p + (size_t) row0s[i] * ld_ab, ld_ab, d_alog.p, d_dt.p, st);
+        }
+        for (int i = 0; i < nseg; ++i) {
+            if (seg_lens[i] < s.conv - 1) continue;
+            m5::gdp_scan_tc(d_pt.p + (size_t) row0s[i] * ld, ld, d_at.p + (size_t) row0s[i] * ld_ab, ld_ab,
+                            d_st.p + (size_t) i * st_sz, d_st.p + (size_t) i * st_sz, seg_lens[i], s,
+                            d_ot.p + (size_t) row0s[i] * oc, st, d_conv_t.p, conv_bytes, false);
+        }
+        for (int i = 0; i < nseg; ++i) {
+            if (seg_lens[i] >= s.conv - 1) continue;
+            const float* pr = d_pt.p + (size_t) row0s[i] * ld;
+            float* cv = d_conv_t.p + (size_t) row0s[i] * cc;
+            float* abp = d_at.p + (size_t) row0s[i] * ld_ab;
+            float* outp = d_ot.p + (size_t) row0s[i] * oc;
+            m5::gdp_conv_prep(pr, ld, d_cw.p, d_ct.p + (size_t) i * cst_sz, seg_lens[i], s, cv, nullptr, abp, ld_ab,
+                              d_alog.p, d_dt.p, st);
+            m5::gdp_conv_commit(pr, ld, 0, d_ct.p + (size_t) i * cst_sz, 1, seg_lens[i], s, st);
+            m5::gdp_gram(cv, cc, abp, ld_ab, seg_lens[i], s, st);
+            m5::gdp_scan_prompt(cv, cc, abp, ld_ab, d_st.p + (size_t) i * st_sz, d_st.p + (size_t) i * st_sz,
+                                seg_lens[i], s, outp, st);
+        }
+        CK(cudaStreamSynchronize(st));
+        const auto all_or = d_or.down(), all_ot = d_ot.down();
+        const auto all_sr = d_sr.down(), all_st = d_st.down();
+        const auto all_cr = d_cr.down(), all_ct = d_ct.down();
+        for (int i = 0; i < nseg; ++i) {
+            const size_t o0 = (size_t) row0s[i] * oc, osz = (size_t) seg_lens[i] * oc;
+            std::vector<float> o_ref(all_or.begin() + o0, all_or.begin() + o0 + osz);
+            std::vector<float> o_got(all_ot.begin() + o0, all_ot.begin() + o0 + osz);
+            std::vector<float> sr_v(all_sr.begin() + (size_t) i * st_sz, all_sr.begin() + (size_t) (i + 1) * st_sz);
+            std::vector<float> st_v(all_st.begin() + (size_t) i * st_sz, all_st.begin() + (size_t) (i + 1) * st_sz);
+            double ocos = 0, orel = 0, scos = 0, srel = 0;
+            check_rel(o_ref, o_got, ocos, orel);
+            check_rel(sr_v, st_v, scos, srel);
+            const bool cst_eq = std::memcmp(all_cr.data() + (size_t) i * cst_sz, all_ct.data() + (size_t) i * cst_sz,
+                                            cst_sz * sizeof(float)) == 0;
+            const bool ok = !any_nonfinite(o_got) && !any_nonfinite(st_v) && cst_eq &&
+                            ((seg_lens[i] < 64) ? (orel == 0.0 && srel == 0.0)
+                                                : (ocos > 0.9999 && orel < 1.5e-2 && scos > 0.9999 && srel < 1.5e-2));
+            expect(ok, "gdp_scan_tc TP4 H=6 mixed seg[%d] R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e cst=%d)",
+                   i, seg_lens[i], ocos, orel, scos, srel, (int) cst_eq);
+        }
+    }
     CK(cudaStreamDestroy(st));
 }

@@ -98,8 +98,6 @@ class EngineBatch:
             return max(1, size() - self.reusable_prefix(meets(), size(), session, turns, req_variant))
 
         def rem_size() -> int:
-            if not meet:
-                return size()
             with self.slot_cv:
                 return rem_size_locked()
 
@@ -219,12 +217,12 @@ class EngineBatch:
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
                         solo_slot = self.pick_slot(solo_meets, size(), session, pin_session, turns,
-                                                   self.slot_hint(stamps))
+                                                   self.slot_hint(stamps), variant=req_variant)
                         if solo_slot is None:
                             alone = False
                         else:
                             admit_rem = rem_size_locked()
-                            self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
+                            self.note_slot_choice(solo_slot, solo_meets, size(), session, turns, variant=req_variant)
                             self.slot_busy[solo_slot] = True
                             self.claim_slot(solo_slot, session, variant=req_variant)
                             reserved, reserved_gen = solo_slot, self.gen
@@ -265,9 +263,11 @@ class EngineBatch:
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
-                                        reserved = self.pick_slot(yield_meets, size(), session, pin_session, turns)
+                                        reserved = self.pick_slot(yield_meets, size(), session, pin_session, turns,
+                                                                  variant=req_variant)
                                         if reserved is not None:
-                                            self.note_slot_choice(reserved, yield_meets, size(), session, turns)
+                                            self.note_slot_choice(reserved, yield_meets, size(), session, turns,
+                                                                  variant=req_variant)
                                             self.slot_busy[reserved] = True
                                             self.claim_slot(reserved, session, variant=req_variant)
                                             reserved_gen = self.gen
@@ -348,7 +348,7 @@ class EngineBatch:
                                         ticket = None
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session, pin_session, turns,
-                                                          self.slot_hint(stamps))
+                                                          self.slot_hint(stamps), variant=req_variant)
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
@@ -357,7 +357,8 @@ class EngineBatch:
                                                    else self.admission.may_go(ticket, busy_sessions))
                                         if allowed:
                                             admit_rem = cur_rem
-                                            self.note_slot_choice(slot, cur_meets, size(), session, turns)
+                                            self.note_slot_choice(slot, cur_meets, size(), session, turns,
+                                                                  variant=req_variant)
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session, variant=req_variant)
                                             slot_gen = self.gen

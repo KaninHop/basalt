@@ -444,7 +444,7 @@ class EngineSlots:
                     + len(self.admission))
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
-                  turns=(), prefer: int | None = None) -> int | None:
+                  turns=(), prefer: int | None = None, variant=None) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -466,16 +466,24 @@ class EngineSlots:
             return None
 
         cancelled = getattr(self, "slot_cancelled", None)
+        sv = getattr(self, "slot_variant", None)
+
+        def var_ok(b):
+            return sv is None or b >= len(sv) or self.variant_compatible(sv[b], variant)
 
         def is_cancelled(b):
             return bool(cancelled and b < len(cancelled) and cancelled[b])
 
         def held_prefix(b):
+            if not var_ok(b):
+                return 0
             m = meet[b]
             own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
             return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
+            if not var_ok(b):
+                return 0
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
             # both start with, or a cancelled turn's checkpoint after the client drops the aborted reply)
             m = meet[b]
@@ -488,7 +496,7 @@ class EngineSlots:
             head = max(pool, key=lambda b: (shared_head(b), is_cancelled(b), -self.slot_used[b]))
             if shared_head(head) > 0:
                 return head
-            if prefer in pool and 0 < meet[prefer] and self.slot_owner.get(prefer) in (None, session):
+            if prefer in pool and var_ok(prefer) and 0 < meet[prefer] and self.slot_owner.get(prefer) in (None, session):
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
@@ -498,7 +506,7 @@ class EngineSlots:
             top = best(mine)
             # the hint only stands in for the least recently used slot: an unowned slot holding a start of the prompt
             # ranks above it, as it ranks above that slot
-            hinted = top == prefer and meet[top] > 0 and not any(held_prefix(b) or shared_head(b) for b in unowned)
+            hinted = top == prefer and var_ok(top) and meet[top] > 0 and not any(held_prefix(b) or shared_head(b) for b in unowned)
             if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0 \
                     or hinted:
                 return top
@@ -529,13 +537,16 @@ class EngineSlots:
         return b
 
     def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
-                         turns=()) -> str | None:
+                         turns=(), variant=None) -> str | None:
         """Why a prompt of `size` tokens went to `slot` while another slot of this session (or one no session owns) holds
         a longer start of it (at least SHARED_HEAD_MIN tokens), else None. Moving off that slot reads the start again unless the engine can copy it
         from there, so the server log says which rule moved it."""
         if not meet:
             return None
-        eligible = [b for b in range(len(meet)) if self.slot_owner.get(b) in (None, session)]
+        sv = getattr(self, "slot_variant", None)
+        eligible = [b for b in range(len(meet))
+                    if self.slot_owner.get(b) in (None, session)
+                    and (sv is None or b >= len(sv) or self.variant_compatible(sv[b], variant))]
         if not eligible:
             return None
         best = max(eligible, key=lambda b: meet[b])
@@ -552,8 +563,9 @@ class EngineSlots:
         return (f"slot {slot} takes a prompt of {size} tokens (holds {meet[slot]} of it); slot {best} holds {m} of "
                 f"them ({held} held) but is not continued: {why}")
 
-    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=()) -> None:
-        line = self.slot_choice_note(slot, meet, size, session, turns)
+    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None,
+                         turns=(), variant=None) -> None:
+        line = self.slot_choice_note(slot, meet, size, session, turns, variant=variant)
         if line is not None:
             print(f"[server] {line}", flush=True)
 

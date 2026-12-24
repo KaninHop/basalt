@@ -534,13 +534,12 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     const bool narrow_list = bk::sampler_list_len(shared.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
     auto fallback_rows = [&]() -> bool {
         if (narrow_list) {
-            for (int t = 0; t < total; ++t) {
-                bk::SamplerParams row_sp = own[slot_of[t]];
-                row_sp.counter += (uint64_t) local_row[t];
+            for (int i = 0; i < v.n; ++i) {
+                bk::SamplerParams row_sp = own[i];
                 row_sp.row_seeds = nullptr;
                 row_sp.row_counters = nullptr;
-                bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
-                                  v.stream);
+                bk::sample_tokens(logits + (size_t) off[i] * g_.n_vocab, v.head[i], g_.n_vocab, nullptr, 0, row_sp,
+                                  bs.picks + off[i], v.stream);
             }
         } else {
             bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);

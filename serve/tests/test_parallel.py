@@ -160,7 +160,7 @@ class GiveWayCancel(unittest.TestCase):
 
         e._take_control = take_control
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None, variant=None: picked
         return e
 
     def test_first_admission_notices_a_prompt_being_submitted(self):
