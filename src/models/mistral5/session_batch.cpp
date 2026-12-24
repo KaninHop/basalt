@@ -59,6 +59,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     batch_verdict_any_ = false;
     batch_verdict_compact_ = true;
     batch_verdict_all_ = (v.n > 0);
+    batch_tp_greedy_ = false;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -73,9 +74,22 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         batch_verdict_any_ = batch_verdict_any_ || v_on;
         batch_verdict_all_ = batch_verdict_all_ && v_on && sg.rows == 1;
     }
+    if (m_.tp_head_sharded() && tp_greedy_shard_enabled() && any_head_ && !batch_verdict_all_) {
+        bool ok_g = true;
+        int nv_head_segs = 0;
+        for (int i = 0; i < v.n; ++i) {
+            const Session* s = static_cast<const Session*>(v.ss[i]);
+            if (s->verdict_on_ || v.head[i] <= 0) continue;
+            ++nv_head_segs;
+            if (!tp_greedy_req_ok(s->verdict_on_, s->draws_.bias(), v.reqs[i], v.reqs[i].logits != nullptr))
+                ok_g = false;
+        }
+        batch_tp_greedy_ = ok_g && nv_head_segs > 0;
+    }
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     key.push_back(batch_dwm_any_ ? (batch_dwm_all_ ? 1u : 2u) : 0u);
     key.push_back(batch_verdict_any_ ? (batch_verdict_all_ ? 1u : 2u) : 0u);
+    key.push_back(batch_tp_greedy_ ? 1u : 0u);
     bool partial_head = false;
     for (int i = 0; i < v.n; ++i)
         if (v.head[i] != v.w.segs[(size_t) i].rows) {
@@ -329,10 +343,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
     if (h == 0) {
         verdict_compact_ = false;
         verdict_compact_row_ = -1;
+        tp_greedy_compact_ = false;
+        tp_greedy_row0_ = -1;
         return;
     }
     const size_t V = (size_t) g_.n_vocab;
     if (verdict_on_ && h == 1 && static_cast<Session*>(v.ss[0])->batch_verdict_compact_) {
+        tp_greedy_compact_ = false;
+        tp_greedy_row0_ = -1;
         const int vrow = sg.row0 + sg.rows - 1;
         if (r.logits) {
             BatchScratch& bs = m_.batch();
@@ -349,6 +367,19 @@ void Session::batch_take(const model::BatchView& v, int i) {
     }
     verdict_compact_ = false;
     verdict_compact_row_ = -1;
+    if (!verdict_on_ && static_cast<Session*>(v.ss[0])->batch_tp_greedy_) {
+        int k0 = 0;
+        for (int j = 0; j < i; ++j) {
+            const Session* sj = static_cast<const Session*>(v.ss[j]);
+            if (!sj->verdict_on_ && v.head[j] > 0) k0 += v.head[j];
+        }
+        tp_greedy_compact_ = true;
+        tp_greedy_row0_ = k0;
+        head_exact_ = false;
+        return;
+    }
+    tp_greedy_compact_ = false;
+    tp_greedy_row0_ = -1;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
                     cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -362,6 +393,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // head row, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc), a list past the narrow path,
 // and the same settings as slot 0 but for its seed and draw index. Each slot's pick is then the one its own call makes.
 bool Session::batch_draw_rows(const model::BatchView& v) {
+    if (v.n > 0 && static_cast<Session*>(v.ss[0])->batch_tp_greedy_) return false;
     bk::SamplerParams* own = m_.batch().rows_p;
     const model::BatchWindow::Seg& s0 = v.w.segs[0];
     for (int i = 0; i < v.n; ++i) {

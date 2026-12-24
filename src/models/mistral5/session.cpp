@@ -466,6 +466,8 @@ BatchScratch::~BatchScratch() {
     if (verdict_logits_h) cudaFreeHost(verdict_logits_h);
     if (verdict_picks) cudaFree(verdict_picks);
     if (verdict_picks_h) cudaFreeHost(verdict_picks_h);
+    if (tp_greedy_picks) cudaFree(tp_greedy_picks);
+    if (tp_greedy_picks_h) cudaFreeHost(tp_greedy_picks_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp,
@@ -585,9 +587,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         if (cudaMalloc(&b.verdict_logits, v_lg_b) != cudaSuccess ||
             cudaMalloc(&b.verdict_picks, v_pk_b) != cudaSuccess ||
             cudaHostAlloc((void**) &b.verdict_logits_h, v_lg_b, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &b.verdict_picks_h, v_pk_b, cudaHostAllocPortable) != cudaSuccess) {
+            cudaHostAlloc((void**) &b.verdict_picks_h, v_pk_b, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMalloc(&b.tp_greedy_picks, v_pk_b) != cudaSuccess ||
+            cudaHostAlloc((void**) &b.tp_greedy_picks_h, v_pk_b, cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
-            err = "cannot allocate compact Verdict-Nano scoring buffers";
+            err = "cannot allocate compact Verdict-Nano / TP greedy scoring buffers";
             return false;
         }
     }

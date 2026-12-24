@@ -83,6 +83,27 @@ inline constexpr int64_t kPromptScores = 1 << 24;
 /// 512K positions and 16 at 1M, half of the scoring kernel's 32.
 inline int64_t wide_prompt_scores(int64_t context) { return std::max(kPromptScores, 128 * context); }
 
+inline bool tp_greedy_shard_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_TP_GREEDY_SHARD");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+inline bool tp_greedy_req_ok(bool verdict_on, const float* session_bias, const model::DecodeRequest& r, bool want_logits) {
+    const bool no_penalties =
+        !r.sampling || r.sampling->penalty_last_n == 0 ||
+        (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
+         r.sampling->penalty_present == 0.0f);
+    return !verdict_on && !want_logits && session_bias == nullptr &&
+           (r.history == nullptr || r.history_len == 0) && no_penalties &&
+           (!r.sampling ||
+            ((r.sampling->greedy || r.sampling->temperature <= 0.0f) &&
+             r.sampling->think_temperature <= 0.0f &&
+             !r.sampling->allow_mask && !r.sampling->logit_bias && !r.sampling->top_ids));
+}
+
 struct PromptBuffers;
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
@@ -228,6 +249,8 @@ struct BatchScratch {
     float* verdict_logits_h = nullptr;               // pinned portable: [max(kBatchCap, verify_rows) * kVerdictLetters]
     int32_t* verdict_picks = nullptr;                // rank 0 device: [max(kBatchCap, verify_rows)]
     int32_t* verdict_picks_h = nullptr;              // pinned portable: [max(kBatchCap, verify_rows)]
+    int32_t* tp_greedy_picks = nullptr;              // rank 0 device: [max(kBatchCap, verify_rows)]
+    int32_t* tp_greedy_picks_h = nullptr;            // pinned portable: [max(kBatchCap, verify_rows)]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
@@ -324,6 +347,8 @@ public:
         verdict_on_ = on;
         verdict_compact_ = false;
         verdict_compact_row_ = -1;
+        tp_greedy_compact_ = false;
+        tp_greedy_row0_ = -1;
         if (on) mtp_next_ = -1;
     }
     bool has_verdict() const override { return m_.verdict_loaded(); }
@@ -471,7 +496,8 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0,
+                 bool tp_greedy = false);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool materialize_verdict_logits(std::string& err);
@@ -482,7 +508,7 @@ private:
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
               const std::function<void(size_t)>& progress = {});
-    void body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body_tp(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool tp_greedy = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, size_t bi = 0, bool verdict_any = false);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -682,6 +708,9 @@ private:
     bool batch_verdict_any_ = false;
     bool batch_verdict_compact_ = false;
     bool batch_verdict_all_ = false;
+    bool batch_tp_greedy_ = false;
+    bool tp_greedy_compact_ = false;
+    int tp_greedy_row0_ = -1;
     bool ragged_prompt_ = false;
     int row_kv_stride_ = kBatchCap;
 };
@@ -706,6 +735,8 @@ struct TpRunCtx {
     bool batch_dwm_all = false;
     bool batch_verdict_any = false;
     bool batch_verdict_all = false;
+    bool tp_greedy = false;
+    bool batch_tp_greedy = false;
     bool ragged_prompt = false;
     int scan_fork = -1;
 };

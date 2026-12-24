@@ -293,10 +293,57 @@ class EngineSlots:
             return (sum(1 for b in self.slot_busy if not b) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
+    @staticmethod
+    def request_variant(sampling: dict | None) -> tuple[bool, bool | None]:
+        """(is_verdict, derisked_bool_or_None) for cache/variant isolation."""
+        if isinstance(sampling, dict) and sampling.get("verdict") is True:
+            return (True, None)
+        if isinstance(sampling, dict) and isinstance(sampling.get("derisked"), bool):
+            return (False, sampling["derisked"])
+        return (False, None)
+
+    @staticmethod
+    def variant_compatible(slot_var, req_var) -> bool:
+        """Whether a slot's cached state matches a request's Verdict/Base/Derisked variant."""
+        if slot_var is None or req_var is None:
+            return True
+        if slot_var[0] != req_var[0]:
+            return False
+        if isinstance(slot_var[1], bool) and isinstance(req_var[1], bool) and slot_var[1] != req_var[1]:
+            return False
+        return True
+
+    def reusable_prefix(self, meet: list[int], size: int, session: str | None = None,
+                        turns=(), variant=None) -> int:
+        """Longest reusable prefix across idle slots respecting ownership, variant isolation, and reuse rules.
+        Caller holds slot_cv."""
+        cancelled = getattr(self, "slot_cancelled", None)
+        sv_list = getattr(self, "slot_variant", None)
+        best = 0
+        for b in self.slot_order:
+            if self.slot_busy[b] or b >= len(meet):
+                continue
+            m = meet[b]
+            if m <= 0 or m >= size:
+                continue
+            if self.slot_owner.get(b) not in (None, session):
+                continue
+            if sv_list is not None and b < len(sv_list) and not self.variant_compatible(sv_list[b], variant):
+                continue
+            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            is_cancelled = bool(cancelled and b < len(cancelled) and cancelled[b])
+            if m >= self.slot_held[b] or own_turn or m >= SHARED_HEAD_MIN or is_cancelled:
+                if m > best:
+                    best = m
+        return best
+
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         self.slot_held[slot] = max(0, int(count))
         self.slot_epoch[slot] += 1
+        sv = getattr(self, "slot_variant", None)
+        if sv is not None and slot < len(sv) and int(count) <= 0:
+            sv[slot] = None
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
             sc[slot] = bool(cancelled)
@@ -491,10 +538,13 @@ class EngineSlots:
         if line is not None:
             print(f"[server] {line}", flush=True)
 
-    def claim_slot(self, slot: int, session: str | None) -> None:
+    def claim_slot(self, slot: int, session: str | None, variant=None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
+        sv = getattr(self, "slot_variant", None)
+        if sv is not None and slot < len(sv) and variant is not None:
+            sv[slot] = variant
         if session is None:
             return
         self.slot_owner[slot] = session

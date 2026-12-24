@@ -36,6 +36,8 @@ public:
     static constexpr size_t kAgRowFloatsMax = 2048 + 256;   // supports both TP=2 (2304) and TP=4 (1152)
     /// Split-KV LSE Reduce-Scatter tile limit (rows per call).
     static constexpr int kLseTileRows = 256;
+    /// Distributed greedy argmax row limit per call.
+    static constexpr int kArgmaxMaxRows = 256;
 
     TpAllReduce() = default;
     ~TpAllReduce();
@@ -62,6 +64,12 @@ public:
     /// output at column offset `r * shard_cols` (used for vocab-parallel LM head).
     void gather_rows_2d(const float* const* src, float* dst0, void* const* streams, int rows, int64_t shard_cols);
 
+    /// Distributed greedy argmax across `[rows][shard_cols]` FP32 logit shards on ranks `0..n_ranks-1`.
+    /// Writes global winning token IDs (`[rows]`) to `picks_out0` on rank 0 using hardware-event sync
+    /// and IEEE-754 order-preserving tie-breaking matching `sampler.cu` (lowest global ID wins ties;
+    /// all-NaN / -Inf rows return 0). `shard_cols` must be a multiple of 4, `rows <= kArgmaxMaxRows`.
+    void argmax_sharded(const float* const* src, int32_t* picks_out0, void* const* streams, int rows, int64_t shard_cols);
+
     /// Gathers `k` rows of `row_bytes` bytes (indexed by device array `ids` on rank 0) across the rank-sharded
     /// tables `rank_w[0..n_ranks-1]` (each holding `rows_per_rank` rows) directly into `dst` on rank 0 via P2P.
     void gather_table_rows_p2p(const uint8_t* const* rank_w, int64_t rows_per_rank, int64_t row_bytes, const int32_t* ids,
@@ -84,7 +92,7 @@ public:
     void sync_peers_to_rank0(void* const* streams);
     void sync_rank0_to_peers(void* const* streams);
     /// Resets ping-pong slot counters before/after CUDA graph capture so captured graphs never wait on external events.
-    void reset_capture_steps() { small_step_ = 0; ag_step_ = 0; lse_step_ = 0; large_used_ = false; }
+    void reset_capture_steps() { small_step_ = 0; ag_step_ = 0; lse_step_ = 0; argmax_step_ = 0; large_used_ = false; }
 
     int n_ranks() const { return n_ranks_; }
     int dev(int rank) const { return dev_[rank]; }
@@ -118,6 +126,8 @@ private:
     // Local BF16/SdsaPart send staging on dev_[r] for CE-pull LSE Reduce-Scatter.
     uint16_t* lse_send_o_[kMaxRanks] = {};
     SdsaPart* lse_send_ml_[kMaxRanks] = {};
+    // Distributed greedy argmax staging on dev_[0]: [2 slots][kMaxRanks][kArgmaxMaxRows] uint64_t.
+    uint64_t* argmax_buf0_ = nullptr;
 
     // Hardware synchronization events (created on dev_[r], cudaEventDisableTiming).
     void* ev_sready_[kMaxRanks][2] = {};
@@ -129,6 +139,8 @@ private:
     void* ev_ag_done_[kMaxRanks][2] = {};
     void* ev_lse_ready_[kMaxRanks][2] = {};
     void* ev_lse_done_[kMaxRanks][2] = {};
+    void* ev_argmax_ready_[kMaxRanks][2] = {};
+    void* ev_argmax_done_[2] = {};
     void* ev_p2r_[kMaxRanks] = {};
     void* ev_r2p_ = nullptr;
     // Dedicated highest-priority streams for allreduce_ring so tiny ring kernels preempt background GEMMs.
@@ -137,6 +149,7 @@ private:
     uint64_t small_step_ = 0;
     uint64_t ag_step_ = 0;
     uint64_t lse_step_ = 0;
+    uint64_t argmax_step_ = 0;
     bool large_used_ = false;
 
     struct ProfRec {

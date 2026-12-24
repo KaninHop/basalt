@@ -135,7 +135,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = verdict_on_ || m_.tp_size() > 1 || !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
+        const bool tp_greedy = !verdict_on_ && m_.tp_head_sharded() && tp_greedy_shard_enabled() &&
+                               !m_.tp_solo_graph() && want_greedy_only && head > 0;
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead, tp_greedy)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;

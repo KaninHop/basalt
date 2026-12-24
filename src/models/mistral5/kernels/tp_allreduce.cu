@@ -295,6 +295,26 @@ bool TpAllReduce::init(const int* devs, int n_ranks, std::string& err) {
             err = "cannot create TP r2p event on GPU 0";
             return false;
         }
+        if (cudaEventCreateWithFlags((cudaEvent_t*) &ev_argmax_ready_[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags((cudaEvent_t*) &ev_argmax_ready_[r][1], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            destroy();
+            err = "cannot create TP argmax ready events on GPU " + std::to_string(dev_[r]);
+            return false;
+        }
+        if (r == 0) {
+            const size_t am_bytes = (size_t) 2 * (size_t) kMaxRanks * (size_t) kArgmaxMaxRows * sizeof(uint64_t);
+            if (cudaMalloc(&argmax_buf0_, am_bytes) != cudaSuccess ||
+                cudaEventCreateWithFlags((cudaEvent_t*) &ev_argmax_done_[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags((cudaEvent_t*) &ev_argmax_done_[1], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                destroy();
+                err = "cannot allocate TP argmax staging on GPU 0";
+                return false;
+            }
+        }
         int prio_lo = 0, prio_hi = 0;
         cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
         if (cudaStreamCreateWithPriority((cudaStream_t*) &ar_st_[r], cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
@@ -309,6 +329,7 @@ bool TpAllReduce::init(const int* devs, int n_ranks, std::string& err) {
     small_step_ = 0;
     ag_step_ = 0;
     lse_step_ = 0;
+    argmax_step_ = 0;
     large_used_ = false;
     cudaSetDevice(prev);
     ready_ = true;
@@ -337,6 +358,18 @@ void TpAllReduce::destroy() {
             if (r == 0 && ev_r2p_) {
                 cudaEventDestroy((cudaEvent_t) ev_r2p_);
                 ev_r2p_ = nullptr;
+            }
+            if (r == 0 && argmax_buf0_) {
+                cudaFree(argmax_buf0_);
+                argmax_buf0_ = nullptr;
+            }
+            for (int s = 0; s < 2; ++s) {
+                if (ev_argmax_ready_[r][s]) cudaEventDestroy((cudaEvent_t) ev_argmax_ready_[r][s]);
+                ev_argmax_ready_[r][s] = nullptr;
+                if (r == 0 && ev_argmax_done_[s]) {
+                    cudaEventDestroy((cudaEvent_t) ev_argmax_done_[s]);
+                    ev_argmax_done_[s] = nullptr;
+                }
             }
             if (ev_ar_in_[r]) {
                 cudaEventDestroy((cudaEvent_t) ev_ar_in_[r]);
@@ -927,6 +960,105 @@ void TpAllReduce::gather_rows_2d(const float* const* src, float* dst0, void* con
     cudaSetDevice(prev);
 }
 
+namespace {
+
+// Strict total order matching sampler.cu: larger finite value wins, lower global id wins ties, -inf/NaN -> 0.
+__device__ __forceinline__ uint64_t tp_argmax_order_key(float v, int32_t id) {
+    if (isnan(v) || v == -INFINITY) return 0ull;
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t b = __float_as_uint(v);
+    const uint32_t ord = (b & 0x80000000u) != 0u ? ~b : (b ^ 0x80000000u);
+    return ((uint64_t) ord << 32) | (uint32_t) (0xffffffffu - (uint32_t) id);
+}
+
+__device__ __forceinline__ uint64_t tp_argmax_warp_max(uint64_t v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+__global__ void __launch_bounds__(256) tp_shard_argmax_kernel(
+    const float* __restrict__ src, uint64_t* __restrict__ dst_slot_r, int64_t shard4, int32_t id_base) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float4* s4 = reinterpret_cast<const float4*>(src) + (int64_t) row * shard4;
+    uint64_t best = 0ull;
+    for (int64_t i = tid; i < shard4; i += 256) {
+        const float4 v = s4[i];
+        const int32_t base = id_base + (int32_t) (i << 2);
+        const uint64_t k0 = tp_argmax_order_key(v.x, base);
+        if (k0 > best) best = k0;
+        const uint64_t k1 = tp_argmax_order_key(v.y, base + 1);
+        if (k1 > best) best = k1;
+        const uint64_t k2 = tp_argmax_order_key(v.z, base + 2);
+        if (k2 > best) best = k2;
+        const uint64_t k3 = tp_argmax_order_key(v.w, base + 3);
+        if (k3 > best) best = k3;
+    }
+    best = tp_argmax_warp_max(best);
+    __shared__ uint64_t s_warp[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_warp[warp] = best;
+    __syncthreads();
+    if (warp == 0) {
+        uint64_t wv = lane < 8 ? s_warp[lane] : 0ull;
+        wv = tp_argmax_warp_max(wv);
+        if (lane == 0) dst_slot_r[row] = wv;
+    }
+}
+
+__global__ void __launch_bounds__(32) tp_merge_argmax_kernel(
+    const uint64_t* __restrict__ slot_base, int32_t* __restrict__ picks_out, int rows, int n_ranks, int stride) {
+    const int row = (int) blockIdx.x * 32 + (int) threadIdx.x;
+    if (row >= rows) return;
+    uint64_t best = 0ull;
+    for (int r = 0; r < n_ranks; ++r) {
+        const uint64_t k = slot_base[(size_t) r * (size_t) stride + (size_t) row];
+        if (k > best) best = k;
+    }
+    picks_out[row] = (best == 0ull) ? 0 : (int32_t) (0xffffffffu - (uint32_t) best);
+}
+
+}  // namespace
+
+void TpAllReduce::argmax_sharded(const float* const* src, int32_t* picks_out0, void* const* streams, int rows, int64_t shard_cols) {
+    if (rows <= 0 || shard_cols <= 0) return;
+    if ((shard_cols & 3) != 0)
+        throw std::runtime_error("mistral5 tp_argmax_sharded: unaligned shard_cols " + std::to_string(shard_cols));
+    if (rows > kArgmaxMaxRows)
+        throw std::runtime_error("mistral5 tp_argmax_sharded: rows " + std::to_string(rows) + " exceeds " +
+                                 std::to_string(kArgmaxMaxRows));
+    int prev = 0;
+    cudaGetDevice(&prev);
+    const int slot = (int) (argmax_step_++ & 1);
+    const int64_t shard4 = shard_cols >> 2;
+    uint64_t* slot_base = argmax_buf0_ + (size_t) slot * (size_t) kMaxRanks * (size_t) kArgmaxMaxRows;
+
+    for (int r = 0; r < n_ranks_; ++r) {
+        cudaSetDevice(dev_[r]);
+        const cudaStream_t st = (cudaStream_t) streams[r];
+        cudaStreamWaitEvent(st, (cudaEvent_t) ev_argmax_done_[slot], 0);
+        uint64_t* dst_slot_r = slot_base + (size_t) r * (size_t) kArgmaxMaxRows;
+        tp_shard_argmax_kernel<<<(unsigned) rows, 256, 0, st>>>(src[r], dst_slot_r, shard4, (int32_t) (r * shard_cols));
+        if (r >= 1) cudaEventRecord((cudaEvent_t) ev_argmax_ready_[r][slot], st);
+    }
+
+    cudaSetDevice(dev_[0]);
+    const cudaStream_t s0 = (cudaStream_t) streams[0];
+    for (int r = 1; r < n_ranks_; ++r) cudaStreamWaitEvent(s0, (cudaEvent_t) ev_argmax_ready_[r][slot], 0);
+    tp_merge_argmax_kernel<<<(unsigned) ((rows + 31) / 32), 32, 0, s0>>>(slot_base, picks_out0, rows, n_ranks_, kArgmaxMaxRows);
+    cudaEventRecord((cudaEvent_t) ev_argmax_done_[slot], s0);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        cudaSetDevice(prev);
+        throw std::runtime_error(std::string("mistral5 tp_argmax_sharded: ") + cudaGetErrorString(e));
+    }
+    cudaSetDevice(prev);
+}
+
 void TpAllReduce::gather_table_rows_p2p(const uint8_t* const* rank_w, int64_t rows_per_rank, int64_t row_bytes, const int32_t* ids,
                                         int64_t k, uint8_t* dst, void* stream0) const {
     if (k <= 0) return;
@@ -1337,6 +1469,8 @@ void TpAllReduce::warm_kernels() {
         (void) cudaFuncGetAttributes(&fa, add_f32_q8_16_kernel);
         (void) cudaFuncGetAttributes(&fa, unpack_q8_16_to_f32_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_gather_2d_pull_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_shard_argmax_kernel);
+        (void) cudaFuncGetAttributes(&fa, tp_merge_argmax_kernel);
         (void) cudaFuncGetAttributes(&fa, gather_table_rows_p2p_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_ag_push_q_iq_kernel);
         (void) cudaFuncGetAttributes(&fa, tp_ag_pack_local_kernel);
