@@ -36,11 +36,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -151,6 +153,7 @@ Mistral5Model::~Mistral5Model() {
         return;
     }
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+    prefill_pool_.reset();
     for (int r = 1; r < tp_size_; ++r) {
         if (tp_streams_[r]) {
             cudaSetDevice(tp_dev_[r]);
@@ -1803,6 +1806,90 @@ PrefillLane* Mistral5Model::ensure_prefill_lane(int lane_idx, int max_chunk, std
         basalt::log::info("basalt mistral5", "parallel prefill lane %d ready (max_chunk=%d)", lane_idx, max_chunk);
     }
     return &pl;
+}
+
+struct PrefillPool {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable done_cv;
+    std::vector<std::thread> threads;
+    uint64_t gen = 0;
+    size_t active = 0;
+    size_t remaining = 0;
+    bool stop = false;
+    const std::function<void(size_t)>* fn = nullptr;
+
+    void worker(size_t wi) {
+        uint64_t my_gen = 0;
+        for (;;) {
+            const std::function<void(size_t)>* task = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || (my_gen != gen && wi < active); });
+                if (stop) break;
+                my_gen = gen;
+                task = fn;
+            }
+            if (task) {
+                try {
+                    (*task)(wi);
+                } catch (...) {
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (remaining > 0 && --remaining == 0) done_cv.notify_one();
+            }
+        }
+    }
+
+    void start(size_t count, const std::function<void(size_t)>& f) {
+        if (count == 0) return;
+        const size_t cap = (size_t) (PrefillLane::kMaxLanes - 1);
+        if (count > cap) count = cap;
+        while (threads.size() < count) {
+            const size_t wi = threads.size();
+            threads.emplace_back([this, wi] { worker(wi); });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = &f;
+            active = count;
+            remaining = count;
+            ++gen;
+        }
+        cv.notify_all();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu);
+        done_cv.wait(lk, [&] { return remaining == 0; });
+        fn = nullptr;
+        active = 0;
+    }
+
+    ~PrefillPool() {
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [&] { return remaining == 0; });
+            stop = true;
+            fn = nullptr;
+            active = 0;
+        }
+        cv.notify_all();
+        for (std::thread& th : threads)
+            if (th.joinable()) th.join();
+    }
+};
+
+void Mistral5Model::prefill_pool_start(size_t count, const std::function<void(size_t)>& fn) {
+    if (count == 0) return;
+    if (!prefill_pool_) prefill_pool_ = std::make_unique<PrefillPool>();
+    prefill_pool_->start(count, fn);
+}
+
+void Mistral5Model::prefill_pool_wait() {
+    if (prefill_pool_) prefill_pool_->wait();
 }
 
 void Mistral5Model::end_extra_prefill_lanes(bool release_all) {

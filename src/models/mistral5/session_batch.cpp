@@ -62,7 +62,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
-        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
+        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys, v.head[i]});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
         batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
@@ -74,6 +74,19 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     key.push_back(batch_dwm_any_ ? (batch_dwm_all_ ? 1u : 2u) : 0u);
     key.push_back(batch_verdict_any_ ? (batch_verdict_all_ ? 1u : 2u) : 0u);
+    bool partial_head = false;
+    for (int i = 0; i < v.n; ++i)
+        if (v.head[i] != v.w.segs[(size_t) i].rows) {
+            partial_head = true;
+            break;
+        }
+    if (any_head_ && ((batch_verdict_any_ && !batch_verdict_all_) || partial_head)) {
+        for (int i = 0; i < v.n; ++i) {
+            const Session* s = static_cast<const Session*>(v.ss[i]);
+            const uint64_t vflag = (s->verdict_on_ && v.head[i] > 0) ? 1ull : 0ull;
+            key.push_back(((uint64_t) (uint32_t) v.head[i] << 1) | vflag);
+        }
+    }
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;

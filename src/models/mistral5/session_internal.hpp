@@ -241,6 +241,8 @@ struct PrefillLane {
     cudaStream_t st[TpAllReduce::kMaxRanks] = {};
     cudaStream_t side = nullptr;
     cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+    cudaEvent_t pre_ev[TpAllReduce::kMaxRanks] = {};
+    cudaEvent_t done_ev[TpAllReduce::kMaxRanks] = {};
     std::unique_ptr<TpAllReduce> tp_ar;
     std::unique_ptr<PromptPath> prompt;
     TpSdsaWork tp_sdsa[TpAllReduce::kMaxRanks];
@@ -442,6 +444,7 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
+        int head = 0;
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);

@@ -417,6 +417,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         // Open lane PromptPaths on the main thread; fold any unavailable extra lane into next_wave.
         struct LaneJob {
             int lane_idx = 0;
+            PrefillLane* lane_ptr = nullptr;
             TpRunCtx ctx;
             std::vector<Seg> segs;
             std::vector<const int32_t*> seg_toks;
@@ -516,6 +517,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             }
             LaneJob jp;
             jp.lane_idx = (int) p;
+            jp.lane_ptr = pl;
             jp.ctx.lane = (int) p;
             jp.ctx.prompt = pl->prompt.get();
             jp.ctx.tp_ar = pl->tp_ar.get();
@@ -608,23 +610,37 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 body_tp_ctx(ctx, w, rows, 0, 0, /*window=*/false);
                 ctx.prompt->use(0);
 
+                static const bool lane_event_sync = []() {
+                    const char* e = std::getenv("MISTRAL5_LANE_EVENT_SYNC");
+                    return !e || std::strcmp(e, "0") != 0;
+                }();
                 if (jobs.size() > 1) {
-                    for (int r = 1; r < N; ++r) {
-                        cudaSetDevice(m_.tp_dev(r));
-                        const cudaError_t ce = cudaStreamSynchronize(ctx.st[r]);
-                        if (ce != cudaSuccess) {
+                    if (lane_event_sync) {
+                        if (job.lane_idx > 0 && job.lane_ptr) {
+                            for (int r = 0; r < N; ++r) {
+                                cudaSetDevice(m_.tp_dev(r));
+                                cudaEventRecord(job.lane_ptr->done_ev[r], ctx.st[r]);
+                            }
                             cudaSetDevice(m_.tp_dev(0));
-                            job.err = "ragged prefill failed on TP rank " + std::to_string(r) + " (lane " +
-                                      std::to_string(job.lane_idx) + "): " + std::string(cudaGetErrorString(ce));
+                        }
+                    } else {
+                        for (int r = 1; r < N; ++r) {
+                            cudaSetDevice(m_.tp_dev(r));
+                            const cudaError_t ce = cudaStreamSynchronize(ctx.st[r]);
+                            if (ce != cudaSuccess) {
+                                cudaSetDevice(m_.tp_dev(0));
+                                job.err = "ragged prefill failed on TP rank " + std::to_string(r) + " (lane " +
+                                          std::to_string(job.lane_idx) + "): " + std::string(cudaGetErrorString(ce));
+                                return;
+                            }
+                        }
+                        cudaSetDevice(m_.tp_dev(0));
+                        const cudaError_t ce = cudaStreamSynchronize(ctx.st[0]);
+                        if (ce != cudaSuccess) {
+                            job.err = "ragged prefill failed (lane " + std::to_string(job.lane_idx) + "): " +
+                                      std::string(cudaGetErrorString(ce));
                             return;
                         }
-                    }
-                    cudaSetDevice(m_.tp_dev(0));
-                    const cudaError_t ce = cudaStreamSynchronize(ctx.st[0]);
-                    if (ce != cudaSuccess) {
-                        job.err = "ragged prefill failed (lane " + std::to_string(job.lane_idx) + "): " +
-                                  std::string(cudaGetErrorString(ce));
-                        return;
                     }
                 }
                 if (!check(job.err)) return;
@@ -634,25 +650,49 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             }
         };
 
+        static const bool lane_event_sync = []() {
+            const char* e = std::getenv("MISTRAL5_LANE_EVENT_SYNC");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
         // Ensure settle() / prompt_->begin() work enqueued on Lane 0 streams is visible to extra lanes.
         if (jobs.size() > 1) {
-            for (int r = 0; r < N; ++r) {
-                cudaSetDevice(m_.tp_dev(r));
-                cudaStreamSynchronize(m_.tp_stream(r));
+            if (lane_event_sync) {
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    for (size_t p = 1; p < jobs.size(); ++p) {
+                        PrefillLane* pl = jobs[p].lane_ptr;
+                        cudaEventRecord(pl->pre_ev[r], m_.tp_stream(r));
+                        cudaStreamWaitEvent(pl->st[r], pl->pre_ev[r], 0);
+                    }
+                }
+                cudaSetDevice(m_.tp_dev(0));
+            } else {
+                for (int r = 0; r < N; ++r) {
+                    cudaSetDevice(m_.tp_dev(r));
+                    cudaStreamSynchronize(m_.tp_stream(r));
+                }
+                cudaSetDevice(m_.tp_dev(0));
             }
-            cudaSetDevice(m_.tp_dev(0));
         }
 
-        // Run lanes concurrently: lanes 1..K-1 on worker threads, lane 0 on main thread.
-        std::vector<std::thread> workers;
-        workers.reserve(jobs.size() > 1 ? jobs.size() - 1 : 0);
-        for (size_t p = 1; p < jobs.size(); ++p)
-            workers.emplace_back([&, p] { exec_job(jobs[p]); });
+        // Run lanes concurrently via persistent pool: lanes 1..K-1 on pool workers, lane 0 on main thread.
+        if (jobs.size() > 1)
+            m_.prefill_pool_start(jobs.size() - 1, [&](size_t wi) { exec_job(jobs[wi + 1]); });
         exec_job(jobs[0]);
-        for (std::thread& th : workers) th.join();
+        if (jobs.size() > 1) m_.prefill_pool_wait();
 
         for (const LaneJob& job : jobs) {
             if (!job.err.empty()) return {model::Status::Error, "mistral5: " + job.err};
+        }
+
+        if (jobs.size() > 1 && lane_event_sync) {
+            for (int r = 0; r < N; ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                for (size_t p = 1; p < jobs.size(); ++p) {
+                    cudaStreamWaitEvent(m_.tp_stream(r), jobs[p].lane_ptr->done_ev[r], 0);
+                }
+            }
+            cudaSetDevice(m_.tp_dev(0));
         }
 
         // Post-wave MTP history update (coalesced stitch + interior rows) & session state commit on main thread.
@@ -712,28 +752,37 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                     }
                 if (!any_interior) continue;
                 if (m_.tp_mtp_sharded() && job.segs.size() > 1) {
-                    std::vector<int32_t> mtp_tok((size_t) job.total_rows, 0);
-                    std::vector<int32_t> mtp_pos((size_t) job.total_rows, -1);
-                    std::vector<Session*> row_sess((size_t) job.total_rows, job.segs[0].s);
+                    std::vector<int32_t> mtp_tok;
+                    std::vector<int32_t> mtp_pos;
+                    std::vector<Session*> row_sess;
+                    std::vector<int> mtp_src_row;
+                    mtp_tok.reserve((size_t) job.total_rows);
+                    mtp_pos.reserve((size_t) job.total_rows);
+                    row_sess.reserve((size_t) job.total_rows);
+                    mtp_src_row.reserve((size_t) job.total_rows);
                     for (size_t i = 0; i < job.segs.size(); ++i) {
                         const Seg& sg = job.segs[i];
-                        if (sg.s->verdict_on_) continue;
+                        if (sg.s->verdict_on_ || sg.rows <= 1) continue;
                         const int32_t* tk = job.seg_toks[i];
-                        for (int j = 0; j < sg.rows; ++j) row_sess[(size_t) (sg.row0 + j)] = sg.s;
                         for (int j = 0; j + 1 < sg.rows; ++j) {
-                            mtp_tok[(size_t) (sg.row0 + j)] = tk[j + 1];
-                            mtp_pos[(size_t) (sg.row0 + j)] = (int32_t) (sg.pos + j);
+                            mtp_tok.push_back(tk[j + 1]);
+                            mtp_pos.push_back((int32_t) (sg.pos + j));
+                            row_sess.push_back(sg.s);
+                            mtp_src_row.push_back(sg.row0 + j);
                         }
                     }
-                    for (int r0 = 0; r0 < job.total_rows; r0 += w0.R) {
-                        const int n = std::min(w0.R, job.total_rows - r0);
-                        bool has_live = false;
-                        for (int k = 0; k < n; ++k)
-                            if (mtp_pos[(size_t) (r0 + k)] >= 0) {
-                                has_live = true;
+                    const int live_rows = (int) mtp_tok.size();
+                    const int step_cap = std::min(w0.R, kTpRowTableCap);
+                    for (int r0 = 0; r0 < live_rows; r0 += step_cap) {
+                        const int n = std::min(step_cap, live_rows - r0);
+                        const int s0 = mtp_src_row[(size_t) r0];
+                        bool contiguous = true;
+                        for (int k = 1; k < n; ++k) {
+                            if (mtp_src_row[(size_t) (r0 + k)] != s0 + k) {
+                                contiguous = false;
                                 break;
                             }
-                        if (!has_live) continue;
+                        }
                         const int mslot = (int) (b.stage_n++ % kStage);
                         core::window_sync::host_sync(b.stage_ev[mslot]);
                         for (int tr = 0; tr < N; ++tr) {
@@ -760,7 +809,25 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                             if (r >= 1) prompt_->tp_stage_tokens(r, n, st);
                             const int32_t* tok_r = r == 0 ? w0.io : tw->io;
                             const int32_t* pos_r = r == 0 ? (w0.io + w0.R) : (tw->io + tw->R);
-                            const float* hr = (r == 0 ? job_hn : job.ctx.prompt->tp_work(r).hn) + (size_t) r0 * E;
+                            const float* src_hn = (r == 0 ? job_hn : job.ctx.prompt->tp_work(r).hn);
+                            const float* hr = nullptr;
+                            if (contiguous) {
+                                hr = src_hn + (size_t) s0 * E;
+                            } else {
+                                float* hr_buf = r == 0 ? w0.streams : (tw->streams + (size_t) 2 * (size_t) tw->R * E);
+                                for (int k = 0; k < n;) {
+                                    int end = k + 1;
+                                    while (end < n &&
+                                           mtp_src_row[(size_t) (r0 + end)] == mtp_src_row[(size_t) (r0 + end - 1)] + 1)
+                                        ++end;
+                                    const size_t run = (size_t) (end - k);
+                                    cudaMemcpyAsync(hr_buf + (size_t) k * E,
+                                                    src_hn + (size_t) mtp_src_row[(size_t) (r0 + k)] * E,
+                                                    run * (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                                    k = end;
+                                }
+                                hr = hr_buf;
+                            }
                             float* xr = r == 0 ? w0.xr : tw->streams;
                             float* xf = r == 0 ? w0.xf : tw->upd;
                             float* xa = r == 0 ? w0.xa : (tw->streams + (size_t) tw->R * E);
@@ -779,7 +846,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                                 prompt_->tp_mx8(r, mt.sdsa.qkv, xa, n, proj, st);
                                 prompt_->tp_bf16(r, mt.sdsa.idx_kw.w, kwr, E, xa, n, kw, kwr, st);
                             }
-                            const SdsaCache& c0 = job.segs[0].s->tp_caches_[r][(size_t) mtp_st];
+                            const SdsaCache& c0 = row_sess[(size_t) r0]->tp_caches_[r][(size_t) mtp_st];
                             const int64_t ld = mt.sdsa.qkv.rows;
                             kv_store_rows_split(proj + qh, proj + qh + g_.head_dim, ld, pos_r, n,
                                                 b.tp_sdsa[r].row_kv + mtp_off, c0, r, N, st);

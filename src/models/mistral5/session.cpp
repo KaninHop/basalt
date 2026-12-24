@@ -661,6 +661,14 @@ void PrefillLane::destroy() {
     tp_ar.reset();
     for (int r = 1; r < tp_size; ++r) {
         cudaSetDevice(tp_dev[r]);
+        if (pre_ev[r]) {
+            cudaEventDestroy(pre_ev[r]);
+            pre_ev[r] = nullptr;
+        }
+        if (done_ev[r]) {
+            cudaEventDestroy(done_ev[r]);
+            done_ev[r] = nullptr;
+        }
         if (st[r]) {
             cudaStreamDestroy(st[r]);
             st[r] = nullptr;
@@ -720,8 +728,25 @@ void PrefillLane::destroy() {
         side = nullptr;
     }
     if (st[0]) {
+        if (pre_ev[0]) {
+            cudaEventDestroy(pre_ev[0]);
+            pre_ev[0] = nullptr;
+        }
+        if (done_ev[0]) {
+            cudaEventDestroy(done_ev[0]);
+            done_ev[0] = nullptr;
+        }
         cudaStreamDestroy(st[0]);
         st[0] = nullptr;
+    } else {
+        if (pre_ev[0]) {
+            cudaEventDestroy(pre_ev[0]);
+            pre_ev[0] = nullptr;
+        }
+        if (done_ev[0]) {
+            cudaEventDestroy(done_ev[0]);
+            done_ev[0] = nullptr;
+        }
     }
     ready = false;
     tp_size = 0;
@@ -765,6 +790,16 @@ bool PrefillLane::init(Mistral5Model& m, int idx, int max_chunk, std::string& er
         if (ce != cudaSuccess) {
             cudaSetDevice(prev);
             err = "cannot create prefill lane TP stream on GPU " + std::to_string(tp_dev[r]);
+            destroy();
+            return false;
+        }
+    }
+    for (int r = 0; r < tp_size; ++r) {
+        cudaSetDevice(tp_dev[r]);
+        if (cudaEventCreateWithFlags(&pre_ev[r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&done_ev[r], cudaEventDisableTiming) != cudaSuccess) {
+            cudaSetDevice(prev);
+            err = "cannot create prefill lane sync events on GPU " + std::to_string(tp_dev[r]);
             destroy();
             return false;
         }

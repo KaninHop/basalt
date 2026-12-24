@@ -61,6 +61,34 @@ bool tp_async_route() {
     return v;
 }
 
+bool is_identity_prefix(const std::vector<int>& rows) {
+    for (size_t j = 0; j < rows.size(); ++j)
+        if (rows[j] != (int) j) return false;
+    return true;
+}
+
+void compact_rows_f32(const float* src, float* dst, const std::vector<int>& rows, int64_t width, cudaStream_t st) {
+    const size_t n = rows.size();
+    for (size_t k = 0; k < n;) {
+        size_t end = k + 1;
+        while (end < n && rows[end] == rows[end - 1] + 1) ++end;
+        const size_t len = end - k;
+        cudaMemcpyAsync(dst + k * (size_t) width, src + (size_t) rows[k] * (size_t) width,
+                        len * (size_t) width * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        k = end;
+    }
+}
+
+// Strict-increasing rows[j] >= j guarantees backward D2D copies never clobber unread sources.
+void scatter_rows_f32_inplace(float* buf, const std::vector<int>& rows, int64_t width, cudaStream_t st) {
+    for (int j = (int) rows.size() - 1; j >= 0; --j) {
+        if (rows[(size_t) j] != j) {
+            cudaMemcpyAsync(buf + (size_t) rows[(size_t) j] * (size_t) width, buf + (size_t) j * (size_t) width,
+                            (size_t) width * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
+    }
+}
+
 bool tp_graph_enabled() {
     static const bool v = []() {
         const char* e = std::getenv("MISTRAL5_TP_GRAPH");
@@ -990,7 +1018,24 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
                                      m_.batch().logits, nullptr, stream_);
             } else {
-                mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+                std::vector<int> nv_rows;
+                nv_rows.reserve((size_t) rows);
+                for (const Seg& sg : segs_) {
+                    if (sg.s->verdict_on_ || sg.head <= 0) continue;
+                    const int r_start = sg.row0 + sg.rows - sg.head;
+                    for (int row = r_start; row < sg.row0 + sg.rows; ++row) nv_rows.push_back(row);
+                }
+                if (!nv_rows.empty()) {
+                    const int K = (int) nv_rows.size();
+                    const bool direct = (K == rows) || is_identity_prefix(nv_rows);
+                    const float* h_in = w.hn;
+                    if (!direct) {
+                        compact_rows_f32(w.hn, w.xa, nv_rows, E, stream_);
+                        h_in = w.xa;
+                    }
+                    mx8(w, m_.head(), h_in, K, m_.batch().logits);
+                    if (!direct) scatter_rows_f32_inplace(m_.batch().logits, nv_rows, g_.n_vocab, stream_);
+                }
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];
                     verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab,
@@ -1919,22 +1964,45 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 verdict_head_replace(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, g_.n_vocab, bs.logits,
                                      nullptr, st[0]);
             } else {
-                if (m_.tp_head_sharded()) {
-                    const float* lg_cp[TpAllReduce::kMaxRanks] = {};
-                    for (int r = 0; r < N; ++r) {
-                        cudaSetDevice(m_.tp_dev(r));
-                        const Mx8& hm = m_.tp_head(r);
-                        if (r == 0) mx8(w, hm, w.hn, rows, bs.tp_logits[0]);
-                        else {
-                            bk::native_quantize_q8_1(tw[r]->hn, tw[r]->xq, (int) hm.K, rows, st[r]);
-                            bk::native_mxfp8_mmvq(hm.w, tw[r]->xq, bs.tp_logits[r], (int) hm.K, (int) hm.rows, rows, st[r]);
+                std::vector<int> nv_rows;
+                nv_rows.reserve((size_t) rows);
+                for (const Seg& sg : segs) {
+                    if (sg.s->verdict_on_ || sg.head <= 0) continue;
+                    const int r_start = sg.row0 + sg.rows - sg.head;
+                    for (int row = r_start; row < sg.row0 + sg.rows; ++row) nv_rows.push_back(row);
+                }
+                if (!nv_rows.empty()) {
+                    const int K = (int) nv_rows.size();
+                    const bool direct = (K == rows) || is_identity_prefix(nv_rows);
+                    if (m_.tp_head_sharded()) {
+                        const float* lg_cp[TpAllReduce::kMaxRanks] = {};
+                        for (int r = 0; r < N; ++r) {
+                            cudaSetDevice(m_.tp_dev(r));
+                            const Mx8& hm = m_.tp_head(r);
+                            const float* h_in = (r == 0 ? w.hn : tw[r]->hn);
+                            if (!direct) {
+                                float* h_tmp = (r == 0 ? w.xa : tw[r]->xa);
+                                compact_rows_f32(h_in, h_tmp, nv_rows, E, st[r]);
+                                h_in = h_tmp;
+                            }
+                            if (r == 0) mx8(w, hm, h_in, K, bs.tp_logits[0]);
+                            else {
+                                bk::native_quantize_q8_1(h_in, tw[r]->xq, (int) hm.K, K, st[r]);
+                                bk::native_mxfp8_mmvq(hm.w, tw[r]->xq, bs.tp_logits[r], (int) hm.K, (int) hm.rows, K, st[r]);
+                            }
+                            lg_cp[r] = bs.tp_logits[r];
                         }
-                        lg_cp[r] = bs.tp_logits[r];
+                        cudaSetDevice(m_.device());
+                        tp_ar->gather_rows_2d(lg_cp, bs.logits, vst, K, g_.n_vocab / N);
+                    } else {
+                        const float* h_in = w.hn;
+                        if (!direct) {
+                            compact_rows_f32(w.hn, w.xa, nv_rows, E, st[0]);
+                            h_in = w.xa;
+                        }
+                        mx8(w, m_.head(), h_in, K, bs.logits);
                     }
-                    cudaSetDevice(m_.device());
-                    tp_ar->gather_rows_2d(lg_cp, bs.logits, vst, rows, g_.n_vocab / N);
-                } else {
-                    mx8(w, m_.head(), w.hn, rows, bs.logits);
+                    if (!direct) scatter_rows_f32_inplace(bs.logits, nv_rows, g_.n_vocab, st[0]);
                 }
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];

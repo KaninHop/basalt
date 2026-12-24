@@ -19,6 +19,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -102,6 +103,7 @@ class PromptPath;
 class TpPromptPath;
 struct BatchScratch;
 struct PrefillLane;
+struct PrefillPool;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -221,6 +223,8 @@ public:
     static int prefill_stream_chunk_config(int streams);
     PrefillLane* ensure_prefill_lane(int lane_idx, int max_chunk, std::string& err);
     void end_extra_prefill_lanes(bool release_all = false);
+    void prefill_pool_start(size_t count, const std::function<void(size_t)>& fn);
+    void prefill_pool_wait();
     GdpShape tp_gdp_shape() const {
         GdpShape s = pack_.geo.gdp;
         s.heads /= tp_size_;
@@ -398,6 +402,7 @@ private:
     cudaStream_t tp_streams_[TpAllReduce::kMaxRanks] = {};
     std::unique_ptr<TpAllReduce> tp_ar_;
     std::vector<std::unique_ptr<PrefillLane>> prefill_lanes_;
+    std::unique_ptr<PrefillPool> prefill_pool_;
     std::vector<DwmBlock> dwm_blocks_;
     float* dwm_vecs_[TpAllReduce::kMaxRanks] = {};
     int dwm_n_vecs_ = 0;
