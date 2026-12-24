@@ -17,7 +17,7 @@ class EngineBatch:
     """ProcessEngine's batched generation."""
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
-                         pin_session=False, stamps=None):
+                         pin_session=False, stamps=None, on_checkpoint=None):
         """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
         when left alone. Prompt reads and admissions take the control lines one at a time; a long read may give way
         to a much shorter waiting one (BYIELD). An early-leaving consumer is STOPped/BSTOPped and drained. The prompt
@@ -33,7 +33,7 @@ class EngineBatch:
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                              pin_session=pin_session, stamps=stamps)
+                                              pin_session=pin_session, stamps=stamps, on_checkpoint=on_checkpoint)
         finally:
             if held["gen"] == self.gen and self.alive():
                 try:
@@ -42,7 +42,7 @@ class EngineBatch:
                     pass
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                          pin_session=False, stamps=None):
+                          pin_session=False, stamps=None, on_checkpoint=None):
         keys = self.sampling_keys(sampling or {})
         if isinstance(ids, PromptText) and ids.clip:
             keys += " clip=1"
@@ -449,6 +449,11 @@ class EngineBatch:
                     if line is None:
                         phase = "none"
                         raise self._died()
+                    if line.startswith("BCK "):
+                        if callable(on_checkpoint):
+                            cb, on_checkpoint = on_checkpoint, None
+                            cb()
+                        continue
                     if line.startswith("BPL "):
                         f = line.split()
                         if len(f) >= 6 and f[2].isdigit() and f[3].isdigit():

@@ -143,7 +143,7 @@ class EngineRun:
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
                     # empty BT are not, so a waiting request cannot be kept alive by them
                     self.batch_progress = time.monotonic()
-                if line.startswith(("BPL ", "BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
+                if line.startswith(("BPL ", "BCK ", "BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
                         slot_q[int(line.split()[1])].put(line)
                         if line.startswith("BDONE "):       # a request that waits for KV room asks again

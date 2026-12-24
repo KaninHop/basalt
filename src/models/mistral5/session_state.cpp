@@ -16,7 +16,10 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -262,7 +265,12 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    const int N = m_.tp_size();
+    const int64_t lpos = (positions + N - 1) / N;
+    const uint64_t grow = positions > backed_
+                              ? (m_.tp_sdsa_sharded() ? (tp_sdsa_pk_[0].growth(lpos) + pk_.growth(positions))
+                                                      : pk_.growth(positions))
+                              : 0;
     const uint64_t after = free_b > grow ? free_b - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
     if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
@@ -371,7 +379,7 @@ void Session::kv_room_take() {
 }
 
 std::string Session::kv_pool_line() const {
-    char line[200];
+    char line[256];
     if (m_.tp2()) {
         const core::KvPool& p0 = m_.kv_pool(0).pool;
         const core::KvPool& p1 = m_.kv_pool(1).pool;
@@ -381,6 +389,24 @@ std::string Session::kv_pool_line() const {
                       (double) pk_.backing() / 1048576.0, (double) r1_.pk.backing() / 1048576.0);
         return line;
     }
+    if (m_.tp_sdsa_sharded()) {
+        const int N = m_.tp_size();
+        uint64_t tot_free = 0, tot_budget = 0, tot_back = 0, min_free = UINT64_MAX;
+        for (int r = 0; r < N; ++r) {
+            const core::KvPool& rp = m_.tp_kv_pool(r).pool;
+            const uint64_t f = rp.free();
+            tot_free += f;
+            tot_budget += rp.budget();
+            tot_back += tp_sdsa_pk_[r].backing();
+            if (r == 0) tot_back += pk_.backing();
+            min_free = std::min(min_free, f);
+        }
+        std::snprintf(line, sizeof line,
+                      "KV pool %.0f of %.0f MiB free (min/rank %.0f MiB), this slot backs %.0f MiB",
+                      (double) tot_free / 1048576.0, (double) tot_budget / 1048576.0,
+                      (double) (min_free == UINT64_MAX ? 0 : min_free) / 1048576.0, (double) tot_back / 1048576.0);
+        return line;
+    }
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
@@ -388,10 +414,28 @@ std::string Session::kv_pool_line() const {
 }
 
 int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
-    if (pk_.empty()) return -1;
     if (positions > m_.context()) return 0;
     const auto* other = dynamic_cast<const Session*>(&freed);
     if (!other || &other->m_ != &m_) return -1;
+    if (m_.tp_sdsa_sharded()) {
+        if (tp_sdsa_pk_[0].empty()) return -1;
+        const int N = m_.tp_size();
+        const int64_t lpos = (positions + N - 1) / N;
+        std::array<core::KvCardNeed, TpAllReduce::kMaxRanks> cards{};
+        for (int r = 0; r < N; ++r) {
+            core::SharedKvPool& shared = m_.tp_kv_pool(r);
+            const std::lock_guard<std::mutex> lk(shared.mu);
+            uint64_t grow = positions > backed_ ? tp_sdsa_pk_[r].growth(lpos) : 0;
+            uint64_t freed_b = other->tp_sdsa_pk_[r].pool_held();
+            if (r == 0) {
+                if (positions > backed_) grow += pk_.growth(positions);
+                freed_b += other->pk_.pool_held();
+            }
+            cards[(size_t) r] = {grow, shared.pool.free(), freed_b};
+        }
+        return core::kv_pool_fits_after(cards.data(), (size_t) N);
+    }
+    if (pk_.empty()) return -1;
     const int first = pk_.fits_after(positions, m_.kv_pool(), other->pk_);
     if (!m_.tp2() || first == 0) return first;
     if (r1_.pk.empty()) return -1;
@@ -403,6 +447,13 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 // cached conversation too, which basalt_kv_cache_used_tokens leaves out.
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
+    if (m_.tp_sdsa_sharded()) {
+        std::vector<CardKv> out;
+        out.reserve((size_t) m_.tp_size());
+        for (int r = 0; r < m_.tp_size(); ++r)
+            out.push_back({m_.tp_dev(r), tp_sdsa_pk_[r].backing() + (r == 0 ? pk_.backing() : 0)});
+        return out;
+    }
     return {{m_.device(), pk_.backing()}};
 }
 
@@ -411,6 +462,15 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
         std::vector<CardKv> out;
         if (const uint64_t h0 = m_.kv_pool(0).reservoir.free_bytes(); h0 > 0) out.push_back({m_.device(0), h0});
         if (const uint64_t h1 = m_.kv_pool(1).reservoir.free_bytes(); h1 > 0) out.push_back({m_.device(1), h1});
+        return out;
+    }
+    if (m_.tp_sdsa_sharded()) {
+        std::vector<CardKv> out;
+        for (int r = 0; r < m_.tp_size(); ++r) {
+            uint64_t held = m_.tp_kv_pool(r).reservoir.free_bytes();
+            if (r == 0) held += m_.kv_pool().reservoir.free_bytes();
+            if (held > 0) out.push_back({m_.tp_dev(r), held});
+        }
         return out;
     }
     const uint64_t held = m_.kv_pool().reservoir.free_bytes();
@@ -432,7 +492,22 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     std::string err;
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
-        if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        static const bool keep_prompt = [] {
+            const char* e = std::getenv("MISTRAL5_CKPT_KEEP_PROMPT");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        const bool need_end = !keep_prompt || m_.tp_size() <= 1 || m_.tier()->lent_bytes() > 0 || m_.vram_loan();
+        if (need_end) {
+            if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        } else {
+            cudaStreamSynchronize(stream_);
+            for (int r = 1; r < m_.tp_size(); ++r) {
+                cudaSetDevice(m_.tp_dev(r));
+                cudaStreamSynchronize(m_.tp_stream(r));
+            }
+            cudaSetDevice(m_.device());
+        }
+        if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }

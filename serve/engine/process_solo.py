@@ -17,7 +17,7 @@ class EngineSolo:
     """ProcessEngine's single-request generation."""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
-                 pin_session=False, stamps=None):
+                 pin_session=False, stamps=None, on_checkpoint=None):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
         `cancel` makes the engine STOP. `stop_soon` (an Event), once set, makes it STOP too, but the tokens of the
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
@@ -32,12 +32,12 @@ class EngineSolo:
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
-                                           stamps)
+                                           stamps, on_checkpoint=on_checkpoint)
             return
         emitted = False
         try:
             for token in self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                             pin_session, stamps):
+                                             pin_session, stamps, on_checkpoint=on_checkpoint):
                 emitted |= token is not None
                 yield token
         except EngineError as e:
@@ -45,7 +45,7 @@ class EngineSolo:
                 raise
             if not cancel.is_set():
                 yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon,
-                                               pin_session, stamps)
+                                               pin_session, stamps, on_checkpoint=on_checkpoint)
 
     def _generate_media(self, ids, max_new, sampling, cancel, media: MediaFile, session, stop_soon, pin_session, stamps):
         """A request with pictures or videos. Those the engine has read before go by name; when it has to read one again
@@ -80,7 +80,8 @@ class EngineSolo:
                 if max_new < 1:
                     return
 
-    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None):
+    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None,
+                       on_checkpoint=None):
         run = self._run
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
@@ -90,7 +91,7 @@ class EngineSolo:
             text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                             pin_session=pin_session, stamps=stamps)
+                                             pin_session=pin_session, stamps=stamps, on_checkpoint=on_checkpoint)
             return
         self._start_read()
         if text is not None:

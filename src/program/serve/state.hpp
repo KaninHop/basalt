@@ -606,6 +606,7 @@ public:
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     double pp_decode_budget_ms_ = 0.0;   ///< remaining decode-burst ms earned after the last mixed prefill chunk
     double pp_last_prefill_ms_ = 0.0;    ///< wall ms of the last mixed prefill_batch() chunk
+    int verdict_prefill_streak_ = 0;     ///< consecutive Verdict-only prefill rounds while chat prefill waited
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;

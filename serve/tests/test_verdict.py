@@ -24,6 +24,7 @@ from serve.verdict import (
     calibrate,
     common_prefix_len,
     encode_verdict_ids,
+    group_verdict_prefixes,
     parse_verdict_items,
     render_verdict_prompt,
 )
@@ -202,6 +203,17 @@ class VerdictUnitTests(unittest.TestCase):
         self.assertEqual(batch_prefix_checkpoint([list(range(100)) + [1], list(range(100)) + [2]]), 0)
         self.assertEqual(batch_prefix_checkpoint([list(range(100))]), 0)
 
+    def test_group_verdict_prefixes_mixed_documents(self):
+        doc_a = [10] * 120
+        doc_b = [20] * 140
+        doc_u = [30] * 100
+        seqs = [doc_a + [1, i] for i in range(6)] + [doc_b + [2, i] for i in range(6)] + [doc_u + [3, 0]]
+        groups = group_verdict_prefixes(seqs)
+        self.assertEqual(len(groups), 3)
+        self.assertEqual(groups[0], (list(range(0, 6)), 120))
+        self.assertEqual(groups[1], (list(range(6, 12)), 140))
+        self.assertEqual(groups[2], ([12], 0))
+
 
 class _FakeTemplate:
     def render(self, messages, tools=None, **_):
@@ -283,6 +295,7 @@ class VerdictHttpTests(unittest.TestCase):
         import time
 
         self.engine.batch = 2
+        self.engine.info = {"prompt_cache": 1}
         order_log: list[tuple[str, int, int | None, str]] = []
         log_mu = threading.Lock()
         prime_entered = threading.Event()
@@ -376,6 +389,79 @@ class VerdictHttpTests(unittest.TestCase):
         ev.set()
         res = self.svc.run_verdict_batch(enc, ev)
         self.assertEqual(res, [None, None])
+
+    def test_batch_coordinator_early_bck_unlock_and_token_srpt(self):
+        import time
+
+        self.engine.batch = 3
+        self.engine.info = {"prompt_cache": 1}
+        events: list[tuple[str, int, str]] = []
+        ev_mu = threading.Lock()
+        sibling_started = threading.Event()
+        allow_prime_finish = threading.Event()
+
+        def fake_run_verdict(ids, cancel, live=None, prefix_ck=0, on_checkpoint=None):
+            idx_val = ids[-1]
+            with ev_mu:
+                events.append(("prime" if prefix_ck > 0 else "sib", idx_val, "start"))
+            if prefix_ck > 0:
+                self.assertIsNotNone(on_checkpoint)
+                on_checkpoint()  # simulate BCK arriving right after evidence prefix checkpoint
+                self.assertTrue(sibling_started.wait(timeout=2.0))
+                allow_prime_finish.wait(timeout=2.0)
+            else:
+                sibling_started.set()
+                time.sleep(0.01)
+            with ev_mu:
+                events.append(("prime" if prefix_ck > 0 else "sib", idx_val, "end"))
+            return {LETTERS[i]: (10.0 if i == 0 else -5.0) for i in range(len(LETTERS))}
+
+        self.svc.run_verdict = fake_run_verdict  # type: ignore[method-assign]
+        enc = [({"id": f"e-{k}", "kind": "choice"}, [555] * 200 + [999, k], ["a", "b"], 3) for k in range(6)]
+        res = self.svc.run_verdict_batch(enc, threading.Event())
+        allow_prime_finish.set()
+        self.assertEqual(len(res), 6)
+        # Sibling must start before prime ends (early BCK unlock).
+        prime_end = next(i for i, e in enumerate(events) if e == ("prime", 0, "end"))
+        self.assertTrue(any(e[0] == "sib" and e[2] == "start" for e in events[:prime_end]))
+
+        # Token-weighted SRPT: two 2-item jobs with identical item counts; lighter token batch runs first.
+        # Use a fresh single-worker Service so execution order is 100% deterministic.
+        eng2 = _FakeEngine()
+        eng2.batch = 1
+        eng2.info = {"prompt_cache": 1}
+        svc2 = Service(eng2, self.tok, template=_FakeTemplate(), model_name="Nano")
+        svc2.stop_ids = set()
+        token_order: list[int] = []
+
+        def track_order(ids, cancel, live=None, prefix_ck=0, on_checkpoint=None):
+            token_order.append(len(ids))
+            return {LETTERS[i]: (10.0 if i == 0 else -5.0) for i in range(len(LETTERS))}
+
+        svc2.run_verdict = track_order  # type: ignore[method-assign]
+        gate = threading.Event()
+        with svc2._verdict_cond:
+            heavy = [({"id": f"h-{k}", "kind": "choice"}, [1] * 2000 + [k], ["a", "b"], 3) for k in range(2)]
+            light = [({"id": f"l-{k}", "kind": "choice"}, [2] * 200 + [k], ["a", "b"], 3) for k in range(2)]
+            j_heavy = {
+                "items": heavy, "results": [None, None],
+                "groups": [{"indices": [0, 1], "next_pos": 0, "prefix_ck": 0, "priming": False}],
+                "started_count": 0, "done_count": 0, "rem_tokens": 4002, "seq": 1,
+                "cancel": gate, "live": None, "error": None, "done_ev": threading.Event(),
+            }
+            j_light = {
+                "items": light, "results": [None, None],
+                "groups": [{"indices": [0, 1], "next_pos": 0, "prefix_ck": 0, "priming": False}],
+                "started_count": 0, "done_count": 0, "rem_tokens": 402, "seq": 2,
+                "cancel": gate, "live": None, "error": None, "done_ev": threading.Event(),
+            }
+            svc2._verdict_jobs.extend([j_heavy, j_light])
+        t = threading.Thread(target=svc2._verdict_worker_loop, daemon=True)
+        svc2._verdict_workers.append(t)
+        t.start()
+        self.assertTrue(j_light["done_ev"].wait(timeout=2.0))
+        self.assertTrue(j_heavy["done_ev"].wait(timeout=2.0))
+        self.assertEqual(token_order, [201, 201, 2001, 2001])
 
 
 if __name__ == "__main__":

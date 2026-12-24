@@ -39,8 +39,9 @@ constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_bat
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
-/// Row-table capacity covering PromptPath::kTpMaxChunk (2048) and MISTRAL5_TP_CHUNK=3072.
-constexpr int kTpRowTableCap = 3072;
+/// Single source of truth for TP chunk / row-table capacity (supports up to MISTRAL5_TP_CHUNK=4096 safely).
+constexpr int kTpMaxChunkLimit = 4096;
+constexpr int kTpRowTableCap = kTpMaxChunkLimit;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {

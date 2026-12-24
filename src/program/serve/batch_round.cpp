@@ -571,6 +571,10 @@ bool Runtime::batch_round() {
                 const char* e = std::getenv("MISTRAL5_VERDICT_DECODE_MAX_MS");
                 return e && e[0] ? std::max(0.0, std::atof(e)) : 50.0;
             }();
+            static const int verdict_max_streak = [] {
+                const char* e = std::getenv("MISTRAL5_VERDICT_MAX_STREAK");
+                return e && e[0] ? std::max(0, std::atoi(e)) : 4;
+            }();
             if (total_avail > ragged_min_rows && !decoding_slots.empty() && pp_decode_budget_ms_ > 0.0) {
                 // Time-sliced decode burst: strip reading slots so they do not fall through as forced decode rows.
                 act = std::move(decoding_slots);
@@ -578,19 +582,39 @@ bool Runtime::batch_round() {
                 deduct_pp_burst = true;
             } else if (total_avail > ragged_min_rows) {
                 bool any_verdict_reading = false;
+                bool has_nv_reading = false;
                 bool has_long_nv_reading = false;
                 for (size_t i = 0; i < reading_slots.size(); ++i) {
                     if (avail[i] <= 0) continue;
                     const BSlot& sl = bs[(size_t) reading_slots[i]];
-                    if (sl.verdict) any_verdict_reading = true;
-                    else if (ragged_long_ctx > 0 && sl.p >= ragged_long_ctx) has_long_nv_reading = true;
+                    if (sl.verdict) {
+                        any_verdict_reading = true;
+                    } else {
+                        has_nv_reading = true;
+                        if (ragged_long_ctx > 0 && sl.p >= ragged_long_ctx) has_long_nv_reading = true;
+                    }
                 }
+                const bool force_chat_turn =
+                    verdict_max_streak > 0 && any_verdict_reading && has_nv_reading &&
+                    verdict_prefill_streak_ >= verdict_max_streak;
                 std::vector<int> sched_slots = reading_slots;
                 std::vector<int> sched_avail = avail;
                 int64_t sched_total_avail = total_avail;
-                // In pure prefill with Verdict + a long-context (128k+) chat slot, keep this round Verdict-only
-                // so a 200k attention pass on Lane 1 never stalls Verdict items on Lane 0.
-                if (decoding_slots.empty() && any_verdict_reading && has_long_nv_reading) {
+                // Under sustained Verdict traffic, guarantee waiting chat slots periodic progress.
+                if (decoding_slots.empty() && any_verdict_reading && has_nv_reading && force_chat_turn) {
+                    sched_slots.clear();
+                    sched_avail.clear();
+                    sched_total_avail = 0;
+                    for (size_t i = 0; i < reading_slots.size(); ++i) {
+                        const BSlot& sl = bs[(size_t) reading_slots[i]];
+                        if (sl.verdict || avail[i] <= 0) continue;
+                        sched_slots.push_back(reading_slots[i]);
+                        sched_avail.push_back(avail[i]);
+                        sched_total_avail += avail[i];
+                    }
+                } else if (decoding_slots.empty() && any_verdict_reading && has_long_nv_reading) {
+                    // In pure prefill with Verdict + a long-context (128k+) chat slot, keep this round Verdict-only
+                    // so a 200k attention pass on Lane 1 never stalls Verdict items on Lane 0.
                     sched_slots.clear();
                     sched_avail.clear();
                     sched_total_avail = 0;
@@ -609,6 +633,7 @@ bool Runtime::batch_round() {
                                              : 1;
                 const size_t nr = sched_slots.size();
                 std::vector<int> alloc(nr, 0);
+                std::vector<int> slot_lane(nr, 0);
                 bool chunk_verdict_only = false;
                 if (active_lanes == 1) {
                     std::vector<RaggedSlotInfo> infos(nr);
@@ -618,7 +643,7 @@ bool Runtime::batch_round() {
                     }
                     const RaggedSingleLanePlan plan = plan_ragged_single_lane(
                         infos, !decoding_slots.empty(), pb_cap, ragged_decode_budget_env,
-                        verdict_mixed_budget, ragged_long_ctx);
+                        verdict_mixed_budget, ragged_long_ctx, force_chat_turn);
                     alloc = plan.alloc;
                     chunk_verdict_only = plan.verdict_only;
                 } else {
@@ -642,6 +667,7 @@ bool Runtime::batch_round() {
                             if (bin_avail[(size_t) p] < bin_avail[(size_t) best]) best = p;
                         bins[(size_t) best].push_back(idx);
                         bin_avail[(size_t) best] += cap_i;
+                        slot_lane[idx] = best;
                     }
                     for (int p = 0; p < active_lanes; ++p) {
                         int rem = pb_cap;
@@ -684,6 +710,7 @@ bool Runtime::batch_round() {
                     req.tokens = tok_bufs.back().data();
                     req.n_tokens = T;
                     req.pos = sl.p;
+                    req.prefill_lane = slot_lane[i];
                     preqs.push_back(req);
                     run_slots.push_back(b);
                 }
@@ -735,7 +762,11 @@ bool Runtime::batch_round() {
                                     std::fflush(stdout);
                                     return false;
                                 }
-                                if (!sl.pend.empty()) ckd_finish();
+                                if (!sl.pend.empty() || sl.verdict) ckd_finish();
+                                if (sl.verdict) {
+                                    std::printf("BCK %d %lld\n", b, (long long) sl.p);
+                                    std::fflush(stdout);
+                                }
                                 sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
                                 sl.pend_root = -1;
                                 if (auto& first = sl.first_token_timing; first && !first->emitted)
@@ -787,6 +818,8 @@ bool Runtime::batch_round() {
                         } else {
                             pp_decode_budget_ms_ = 0.0;
                         }
+                        if (chunk_verdict_only && has_nv_reading) ++verdict_prefill_streak_;
+                        else verdict_prefill_streak_ = 0;
                         if (decoding_slots.empty()) return true;
                         act = std::move(decoding_slots);
                         any_reading = false;

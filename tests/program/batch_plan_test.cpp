@@ -797,6 +797,29 @@ int run_batch_plan_test() {
             /*long_ctx_thresh=*/131072);
         check(p6.verdict_only && p6.alloc == std::vector<int>({0, 300}),
               "plan_ragged_single_lane: pure prefill keeps 200k chat out of Verdict round");
+
+        // 6. Starvation guard (force_chat_turn = true): waiting 200k chat gets 256, short chat gets 512.
+        const RaggedSingleLanePlan p7 = plan_ragged_single_lane(
+            {{4000, 200000, false}, {1024, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072, /*force_chat_turn=*/true);
+        check(!p7.verdict_only && !p7.has_verdict && p7.budget == 256 && p7.alloc == std::vector<int>({256, 0}),
+              "plan_ragged_single_lane: force_chat_turn grants 256 tokens to waiting 200k chat");
+
+        const RaggedSingleLanePlan p8 = plan_ragged_single_lane(
+            {{4000, 4096, false}, {1024, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072, /*force_chat_turn=*/true);
+        check(!p8.verdict_only && !p8.has_verdict && p8.budget == 512 && p8.alloc == std::vector<int>({512, 0}),
+              "plan_ragged_single_lane: force_chat_turn grants 512 tokens to waiting short chat");
+
+        // 7. force_chat_turn with no waiting chat still serves Verdict normally.
+        const RaggedSingleLanePlan p9 = plan_ragged_single_lane(
+            {{600, 0, true}, {600, 0, true}},
+            /*has_decoding=*/true, /*pb_cap=*/2048, /*env_budget=*/0, /*verdict_mixed_budget=*/1024,
+            /*long_ctx_thresh=*/131072, /*force_chat_turn=*/true);
+        check(p9.verdict_only && p9.alloc == std::vector<int>({600, 424}),
+              "plan_ragged_single_lane: force_chat_turn without waiting chat still serves Verdict");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

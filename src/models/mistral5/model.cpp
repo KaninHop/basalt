@@ -1781,9 +1781,9 @@ int Mistral5Model::prefill_stream_chunk_config(int streams) {
     (void) streams;
     if (const char* e = std::getenv("MISTRAL5_PREFILL_STREAM_CHUNK"); e && e[0]) {
         const int v = std::atoi(e);
-        if (v == 512 || v == 1024 || v == 2048) return v;
+        if (v == 512 || v == 1024 || v == 2048 || v == 3072 || v == 4096) return std::min(v, kTpRowTableCap);
     }
-    return PromptPath::tp_max_chunk();
+    return std::min(PromptPath::tp_max_chunk(), kTpRowTableCap);
 }
 
 PrefillLane* Mistral5Model::ensure_prefill_lane(int lane_idx, int max_chunk, std::string& err) {

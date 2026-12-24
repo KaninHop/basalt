@@ -296,7 +296,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         return {};
     }
     const int max_lanes = m_.prefill_streams_config();
-    const int lane_cap = m_.prefill_stream_chunk_config(max_lanes);
+    const int lane_cap = std::min(m_.prefill_stream_chunk_config(max_lanes), kTpRowTableCap);
     std::vector<int> active_idx;
     active_idx.reserve((size_t) n);
     int total_rows = 0;
@@ -309,7 +309,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         total_rows += reqs[i].n_tokens;
     }
     if (active_idx.empty()) return {};
-    if (has_images || (max_lanes == 1 && (total_rows > lane_cap || total_rows > kTpRowTableCap))) {
+    if (has_images || (max_lanes == 1 && total_rows > lane_cap)) {
         for (int i : active_idx)
             if (model::Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
         return {};
@@ -326,7 +326,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
 
     // If any single item exceeds lane_cap, fall back cleanly to serial prefill_chunk.
     for (int i : active_idx) {
-        if (reqs[i].n_tokens > lane_cap || reqs[i].n_tokens > kTpRowTableCap) {
+        if (reqs[i].n_tokens > lane_cap) {
             for (int j : active_idx)
                 if (model::Result r = sessions[j]->prefill_chunk(reqs[j]); !r.ok()) return r;
             return {};
@@ -339,7 +339,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
         s->stale_ = true;
         if (!s->settle(reqs[i].pos, err)) return {model::Status::Error, "mistral5: " + err};
         s->hist_.resize((size_t) std::min<int64_t>(reqs[i].pos, (int64_t) s->hist_.size()));
-        m_.draft_ctx(reqs[i].tokens, reqs[i].n_tokens, -1, stream_);
+        if (!s->verdict_on_) m_.draft_ctx(reqs[i].tokens, reqs[i].n_tokens, -1, stream_);
     }
 
     const int N = m_.tp_size();
@@ -347,9 +347,26 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
     const int E = g_.n_embd;
     BatchScratch& b = m_.batch();
 
-    // LPT sort descending by length for balanced multi-lane bin packing.
-    std::sort(active_idx.begin(), active_idx.end(),
-              [&](int a, int b_idx) { return reqs[a].n_tokens > reqs[b_idx].n_tokens; });
+    // Respect caller-provided prefill_lane assignments when every segment specifies a valid lane
+    // and no lane exceeds lane_cap; otherwise fall back to LPT bin packing.
+    bool use_caller_lanes = true;
+    std::vector<std::vector<int>> caller_bins((size_t) max_lanes);
+    std::vector<int> caller_rows((size_t) max_lanes, 0);
+    for (int idx : active_idx) {
+        const int ln = reqs[idx].prefill_lane;
+        if (ln < 0 || ln >= max_lanes || caller_rows[(size_t) ln] + reqs[idx].n_tokens > lane_cap) {
+            use_caller_lanes = false;
+            break;
+        }
+        caller_bins[(size_t) ln].push_back(idx);
+        caller_rows[(size_t) ln] += reqs[idx].n_tokens;
+    }
+
+    // LPT sort descending by length for balanced multi-lane bin packing (fallback only).
+    if (!use_caller_lanes) {
+        std::sort(active_idx.begin(), active_idx.end(),
+                  [&](int a, int b_idx) { return reqs[a].n_tokens > reqs[b_idx].n_tokens; });
+    }
 
     const int need_lanes = (total_rows + lane_cap - 1) / lane_cap;
     const int target_lanes =
@@ -359,31 +376,41 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
 
     std::vector<int> remaining = std::move(active_idx);
     while (!remaining.empty()) {
-        // Pack one wave across up to target_lanes disjoint bins (each <= lane_cap rows).
-        std::vector<std::vector<int>> bins((size_t) target_lanes);
-        std::vector<int> bin_rows((size_t) target_lanes, 0);
-        std::vector<int> next_wave;
-        for (int idx : remaining) {
-            const int rn = reqs[idx].n_tokens;
-            int best = -1;
-            for (int p = 0; p < target_lanes; ++p) {
-                if (bin_rows[(size_t) p] + rn <= lane_cap && (best < 0 || bin_rows[(size_t) p] < bin_rows[(size_t) best]))
-                    best = p;
-            }
-            if (best >= 0) {
-                bins[(size_t) best].push_back(idx);
-                bin_rows[(size_t) best] += rn;
-            } else {
-                next_wave.push_back(idx);
-            }
-        }
-        // Drop empty bins.
         std::vector<std::vector<int>> wave_bins;
         std::vector<int> wave_rows;
-        for (size_t p = 0; p < bins.size(); ++p) {
-            if (!bins[p].empty()) {
-                wave_bins.push_back(std::move(bins[p]));
-                wave_rows.push_back(bin_rows[p]);
+        std::vector<int> next_wave;
+        if (use_caller_lanes) {
+            use_caller_lanes = false;   // single-wave caller plan; any unavailable extra lane folds into LPT next_wave
+            for (size_t p = 0; p < caller_bins.size(); ++p) {
+                if (!caller_bins[p].empty()) {
+                    wave_bins.push_back(std::move(caller_bins[p]));
+                    wave_rows.push_back(caller_rows[p]);
+                }
+            }
+        } else {
+            // Pack one wave across up to target_lanes disjoint bins (each <= lane_cap rows).
+            std::vector<std::vector<int>> bins((size_t) target_lanes);
+            std::vector<int> bin_rows((size_t) target_lanes, 0);
+            for (int idx : remaining) {
+                const int rn = reqs[idx].n_tokens;
+                int best = -1;
+                for (int p = 0; p < target_lanes; ++p) {
+                    if (bin_rows[(size_t) p] + rn <= lane_cap && (best < 0 || bin_rows[(size_t) p] < bin_rows[(size_t) best]))
+                        best = p;
+                }
+                if (best >= 0) {
+                    bins[(size_t) best].push_back(idx);
+                    bin_rows[(size_t) best] += rn;
+                } else {
+                    next_wave.push_back(idx);
+                }
+            }
+            // Drop empty bins.
+            for (size_t p = 0; p < bins.size(); ++p) {
+                if (!bins[p].empty()) {
+                    wave_bins.push_back(std::move(bins[p]));
+                    wave_rows.push_back(bin_rows[p]);
+                }
             }
         }
 

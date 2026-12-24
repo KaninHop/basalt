@@ -220,6 +220,7 @@ int PromptPath::tp_max_chunk() {
         const int parsed = std::atoi(env);
         if (parsed == 512 || parsed == 1024 || parsed == 2048 || parsed == 3072 || parsed == 4096) v = parsed;
     }
+    v = std::min(v, kTpRowTableCap);
     cached = v;
     return v;
 }

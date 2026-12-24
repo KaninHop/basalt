@@ -191,6 +191,7 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    int prefill_lane = -1;               ///< optional caller-assigned lane index (0..lanes-1) for prefill_batch; -1 = auto-pack
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).

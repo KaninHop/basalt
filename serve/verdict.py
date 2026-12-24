@@ -199,3 +199,28 @@ def batch_prefix_checkpoint(seqs: list[list[int]], min_prefix: int = 64, min_sav
     if (len(seqs) - 1) * lcp < min_saved:
         return 0
     return lcp
+
+
+def group_verdict_prefixes(seqs: list[list[int]], min_prefix: int = 64, min_saved: int = 512) -> list[tuple[list[int], int]]:
+    """Group item indices by exact leading token prefix and compute per-group checkpoint positions.
+
+    Prevents a single unrelated document in a mixed batch from disabling prefix reuse for other groups.
+    Returns `[(indices, prefix_ck), ...]` preserving first-seen bucket order.
+    """
+    if not seqs:
+        return []
+    buckets: dict[tuple[int, ...], list[int]] = {}
+    short: list[int] = []
+    for i, s in enumerate(seqs):
+        if len(s) >= min_prefix + 2:
+            key = tuple(s[:min_prefix])
+            buckets.setdefault(key, []).append(i)
+        else:
+            short.append(i)
+    groups: list[tuple[list[int], int]] = []
+    for idxs in buckets.values():
+        ck = batch_prefix_checkpoint([seqs[i] for i in idxs], min_prefix=min_prefix, min_saved=min_saved)
+        groups.append((idxs, ck))
+    if short:
+        groups.append((short, 0))
+    return groups

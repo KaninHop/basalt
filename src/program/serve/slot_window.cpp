@@ -384,7 +384,11 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
                 return false;
             }
-            if (!sl.pend.empty()) ckd_finish();
+            if (!sl.pend.empty() || sl.verdict) ckd_finish();
+            if (sl.verdict) {
+                std::printf("BCK %d %lld\n", b, (long long) sl.p);
+                std::fflush(stdout);
+            }
             sl.pend_prompt_ms += std::chrono::duration<double, std::milli>(Clock::now() - ckpt0).count();
             sl.pend_root = -1;
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());

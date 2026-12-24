@@ -23,7 +23,7 @@ class ServiceRaw:
 
 
     def run_raw(self, text, max_new, sampling, cancel, session=None, live=None,
-                pin_session=False) -> Iterator[tuple[str, object]]:
+                pin_session=False, on_checkpoint=None) -> Iterator[tuple[str, object]]:
         """The raw-completion path (/v1/completions, /api/v1/generate): `text` is the model's prompt as sent -
         no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
@@ -114,6 +114,8 @@ class ServiceRaw:
                     more = {"stamps": stamps} if takes_stamps else {}
                     if pin_session and "pin_session" in params:
                         more["pin_session"] = True
+                    if on_checkpoint is not None and "on_checkpoint" in params:
+                        more["on_checkpoint"] = on_checkpoint
                     before = getattr(self.engine, "last", None)
                     if live is not None:
                         live.state = "prompt"
@@ -260,7 +262,8 @@ class ServiceRaw:
             done["stop_sequence"] = stops.hit
         yield "done", done
 
-    def run_verdict(self, ids: list[int], cancel, live=None, prefix_ck: int = 0) -> dict[int, float]:
+    def run_verdict(self, ids: list[int], cancel, live=None, prefix_ck: int = 0,
+                    on_checkpoint=None) -> dict[int, float]:
         """Run a single-token Verdict-Nano pass over raw token IDs and return `{token_id: raw_logprob}`."""
         prev_path = getattr(self.request_ctx, "path", None)
         prev_model = getattr(self.request_ctx, "model", None)
@@ -283,7 +286,7 @@ class ServiceRaw:
             sampling["prefix_ck"] = int(prefix_ck)
         tok_obj = None
         try:
-            for kind, x in self.run_raw(ids, 1, sampling, cancel, live=live):
+            for kind, x in self.run_raw(ids, 1, sampling, cancel, live=live, on_checkpoint=on_checkpoint):
                 if kind == "logprobs":
                     tok_obj = x
         finally:
@@ -305,63 +308,89 @@ class ServiceRaw:
                     # Prune finished/aborted jobs that have no remaining in-flight items.
                     alive_jobs = []
                     for j in self._verdict_jobs:
-                        if (j["next_idx"] >= len(j["items"]) or j["error"] is not None or j["cancel"].is_set()) \
-                                and j["done_count"] >= j["next_idx"]:
+                        if (j["started_count"] >= len(j["items"]) or j["error"] is not None or j["cancel"].is_set()) \
+                                and j["done_count"] >= j["started_count"]:
                             j["done_ev"].set()
                         else:
                             alive_jobs.append(j)
                     self._verdict_jobs = alive_jobs
 
-                    eligible = [
-                        j for j in self._verdict_jobs
-                        if j["next_idx"] < len(j["items"])
-                        and not j["priming"]
-                        and j["error"] is None
-                        and not j["cancel"].is_set()
-                    ]
+                    eligible = []
+                    for j in self._verdict_jobs:
+                        if j["error"] is not None or j["cancel"].is_set():
+                            continue
+                        grp = next(
+                            (g for g in j["groups"] if g["next_pos"] < len(g["indices"]) and not g["priming"]),
+                            None,
+                        )
+                        if grp is not None:
+                            eligible.append((j, grp))
                     if eligible:
-                        # SRPT + FIFO tie-break: drain shortest/active request cleanly without cross-request thrashing.
-                        job = min(eligible, key=lambda j: (len(j["items"]) - j["next_idx"], j["seq"]))
-                        idx = job["next_idx"]
-                        job["next_idx"] += 1
-                        is_prime = (idx == 0 and job["prefix_ck"] > 0)
+                        # Token-weighted SRPT + FIFO tie-break: drain lightest active request cleanly.
+                        job, grp = min(eligible, key=lambda pair: (pair[0]["rem_tokens"], pair[0]["seq"]))
+                        idx = grp["indices"][grp["next_pos"]]
+                        grp["next_pos"] += 1
+                        is_prime = (grp["next_pos"] == 1 and grp["prefix_ck"] > 0)
                         if is_prime:
-                            job["priming"] = True
+                            grp["priming"] = True
+                        job["started_count"] += 1
+                        item_toks = len(job["items"][idx][1])
+                        job["rem_tokens"] = max(0, job["rem_tokens"] - item_toks)
                         break
                     self._verdict_cond.wait()
 
             item, ids, names, _ = job["items"][idx]
             err = None
             res = None
+            unlocked = False
+
+            def unlock_group() -> None:
+                nonlocal unlocked
+                with self._verdict_cond:
+                    if not unlocked and grp["priming"]:
+                        grp["priming"] = False
+                        unlocked = True
+                        self._verdict_cond.notify_all()
+
             try:
-                lps = self.run_verdict(
-                    ids, job["cancel"], live=job["live"],
-                    prefix_ck=(job["prefix_ck"] if is_prime else 0),
-                )
+                if is_prime:
+                    try:
+                        lps = self.run_verdict(
+                            ids, job["cancel"], live=job["live"],
+                            prefix_ck=grp["prefix_ck"], on_checkpoint=unlock_group,
+                        )
+                    except TypeError:
+                        # Compatibility with fakes/overrides that omit `on_checkpoint`.
+                        lps = self.run_verdict(
+                            ids, job["cancel"], live=job["live"],
+                            prefix_ck=grp["prefix_ck"],
+                        )
+                else:
+                    lps = self.run_verdict(ids, job["cancel"], live=job["live"])
                 cal = calibrate(names, item["kind"], lps)
                 res = {"id": item["id"], **cal}
             except BaseException as exc:
                 err = exc
             finally:
                 with self._verdict_cond:
-                    if is_prime:
-                        job["priming"] = False
+                    if is_prime and grp["priming"]:
+                        grp["priming"] = False
                     if err is not None:
                         if job["error"] is None:
                             job["error"] = err
                     else:
                         job["results"][idx] = res
                     job["done_count"] += 1
-                    if (job["next_idx"] >= len(job["items"]) or job["error"] is not None or job["cancel"].is_set()) \
-                            and job["done_count"] >= job["next_idx"]:
+                    if (job["started_count"] >= len(job["items"]) or job["error"] is not None or job["cancel"].is_set()) \
+                            and job["done_count"] >= job["started_count"]:
                         if job in self._verdict_jobs:
                             self._verdict_jobs.remove(job)
                         job["done_ev"].set()
                     self._verdict_cond.notify_all()
 
     def run_verdict_batch(self, encoded: list[tuple], cancel, live=None) -> list[dict]:
-        """Run a batch of encoded Verdict-Nano items through the shared SRPT + prefix-primed coordinator."""
-        from serve.verdict import batch_prefix_checkpoint, calibrate
+        """Run a batch of encoded Verdict-Nano items with evidence grouping, early BCK unlock, and token-weighted SRPT."""
+        from serve.verdict import calibrate, group_verdict_prefixes
 
         env_workers = int(os.environ.get("BASALT_VERDICT_WORKERS") or 0)
         n_workers = env_workers if env_workers > 0 else max(1, int(getattr(self.engine, "batch", 1) or 1))
@@ -371,8 +400,19 @@ class ServiceRaw:
             cal = calibrate(names, item["kind"], lps)
             return [{"id": item["id"], **cal}]
 
-        prefix_cache_on = os.environ.get("BASALT_VERDICT_PREFIX_CACHE", "1") != "0"
-        prefix_ck = batch_prefix_checkpoint([ids for _, ids, _, _ in encoded]) if prefix_cache_on else 0
+        eng_info = getattr(self.engine, "info", None) or {}
+        engine_can_cache = bool(getattr(self.engine, "batch", 0)) and eng_info.get("prompt_cache", 1) != 0
+        prefix_cache_on = os.environ.get("BASALT_VERDICT_PREFIX_CACHE", "1") != "0" and engine_can_cache
+        seqs = [ids for _, ids, _, _ in encoded]
+        if prefix_cache_on:
+            raw_groups = group_verdict_prefixes(seqs)
+        else:
+            raw_groups = [(list(range(len(encoded))), 0)]
+        groups = [
+            {"indices": idxs, "next_pos": 0, "prefix_ck": ck, "priming": False}
+            for idxs, ck in raw_groups
+        ]
+        total_tokens = sum(len(s) for s in seqs)
 
         with self._verdict_cond:
             while len(self._verdict_workers) < n_workers:
@@ -387,11 +427,11 @@ class ServiceRaw:
             job = {
                 "items": encoded,
                 "results": [None] * len(encoded),
-                "next_idx": 0,
+                "groups": groups,
+                "started_count": 0,
                 "done_count": 0,
+                "rem_tokens": total_tokens,
                 "seq": self._verdict_seq,
-                "prefix_ck": prefix_ck,
-                "priming": False,
                 "cancel": cancel,
                 "live": live,
                 "error": None,
@@ -403,7 +443,7 @@ class ServiceRaw:
         while not job["done_ev"].wait(timeout=0.05):
             if cancel.is_set():
                 with self._verdict_cond:
-                    if job["done_count"] >= job["next_idx"]:
+                    if job["done_count"] >= job["started_count"]:
                         if job in self._verdict_jobs:
                             self._verdict_jobs.remove(job)
                         job["done_ev"].set()

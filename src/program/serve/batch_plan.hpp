@@ -602,9 +602,11 @@ struct RaggedSingleLanePlan {
 };
 
 /// Single-lane ragged prefill allocation with Verdict-first SRPT packing and decoupled long-context halving.
+/// When `force_chat_turn` is true and non-Verdict reading slots have pending work, Verdict is deferred for
+/// one round so waiting chat requests cannot be starved under sustained Verdict traffic.
 inline RaggedSingleLanePlan plan_ragged_single_lane(const std::vector<RaggedSlotInfo>& slots, bool has_decoding,
                                                     int pb_cap, int env_budget, int verdict_mixed_budget,
-                                                    int64_t long_ctx_thresh) {
+                                                    int64_t long_ctx_thresh, bool force_chat_turn = false) {
     RaggedSingleLanePlan plan;
     const size_t nr = slots.size();
     plan.alloc.assign(nr, 0);
@@ -615,6 +617,31 @@ inline RaggedSingleLanePlan plan_ragged_single_lane(const std::vector<RaggedSlot
         if (slots[i].avail <= 0) continue;
         if (slots[i].verdict) verdict_idx.push_back(i);
         else nv_idx.push_back(i);
+    }
+
+    if (force_chat_turn && !nv_idx.empty()) {
+        int64_t max_nv_pos = 0;
+        for (size_t idx : nv_idx) max_nv_pos = std::max(max_nv_pos, slots[idx].pos);
+        const int decode_budget = mixed_prefill_decode_budget(env_budget, max_nv_pos, long_ctx_thresh);
+        const int budget = has_decoding ? std::min(pb_cap, decode_budget) : pb_cap;
+        plan.budget = budget;
+        int rem = budget;
+        while (rem > 0) {
+            int active_r = 0;
+            for (size_t idx : nv_idx)
+                if (plan.alloc[idx] < std::min(slots[idx].avail, budget)) ++active_r;
+            if (active_r == 0) break;
+            const int share = std::max(1, rem / active_r);
+            for (size_t idx : nv_idx) {
+                if (rem <= 0) break;
+                const int cap_i = std::min(slots[idx].avail, budget);
+                if (plan.alloc[idx] >= cap_i) continue;
+                const int add = std::min({share, cap_i - plan.alloc[idx], rem});
+                plan.alloc[idx] += add;
+                rem -= add;
+            }
+        }
+        return plan;
     }
 
     if (!verdict_idx.empty()) {
