@@ -666,6 +666,7 @@ private:
     bool batch_dwm_all_ = false;
     bool verdict_on_ = false;
     bool batch_verdict_any_ = false;
+    bool batch_verdict_all_ = false;
     bool ragged_prompt_ = false;
     int row_kv_stride_ = kBatchCap;
 };
@@ -689,6 +690,7 @@ struct TpRunCtx {
     bool batch_dwm_any = false;
     bool batch_dwm_all = false;
     bool batch_verdict_any = false;
+    bool batch_verdict_all = false;
     bool ragged_prompt = false;
     int scan_fork = -1;
 };

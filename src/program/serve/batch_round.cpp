@@ -653,6 +653,7 @@ bool Runtime::batch_round() {
                     run_slots.push_back(b);
                 }
                 if (!run_slots.empty()) {
+                    for (int b : run_slots) slot_session(b).set_verdict(bs[(size_t) b].verdict);
                     const Clock::time_point pt0 = Clock::now();
                     const basalt::model::Result pr = ss[0]->prefill_batch(ss.data(), preqs.data(), (int) run_slots.size());
                     const Clock::time_point pt1 = Clock::now();

@@ -230,7 +230,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
-            if (!m_.mtp()) continue;
+            if (!m_.mtp() || verdict_on_) {
+                if (verdict_on_) mtp_next_ = -1;
+                continue;
+            }
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
@@ -652,7 +655,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                     for (size_t i = 0; i < job.segs.size(); ++i) {
                         const Seg& sg = job.segs[i];
                         const int32_t* tk = job.seg_toks[i];
-                        if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
+                        if (!sg.s->verdict_on_ && sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
                             if (!sg.s->history_queue(sg.pos - 1, 1, tk, /*first_from_last=*/true, nullptr)) {
                                 cudaMemcpyAsync(sg.s->ds_.w.hn, sg.s->h_last_, (size_t) E * 4,
                                                 cudaMemcpyDeviceToDevice, stream_);
@@ -676,7 +679,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 const float* job_hn = job.ctx.prompt->work().hn;
                 bool any_interior = false;
                 for (const Seg& sg : job.segs)
-                    if (sg.rows > 1) {
+                    if (!sg.s->verdict_on_ && sg.rows > 1) {
                         any_interior = true;
                         break;
                     }
@@ -687,6 +690,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                     std::vector<Session*> row_sess((size_t) job.total_rows, job.segs[0].s);
                     for (size_t i = 0; i < job.segs.size(); ++i) {
                         const Seg& sg = job.segs[i];
+                        if (sg.s->verdict_on_) continue;
                         const int32_t* tk = job.seg_toks[i];
                         for (int j = 0; j < sg.rows; ++j) row_sess[(size_t) (sg.row0 + j)] = sg.s;
                         for (int j = 0; j + 1 < sg.rows; ++j) {
@@ -763,6 +767,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 } else {
                     for (size_t i = 0; i < job.segs.size(); ++i) {
                         const Seg& sg = job.segs[i];
+                        if (sg.s->verdict_on_) continue;
                         const int32_t* tk = job.seg_toks[i];
                         if (sg.rows > 1) {
                             const float* h_tp[TpAllReduce::kMaxRanks] = {};
@@ -782,6 +787,10 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 const float* job_hn = job.ctx.prompt->work().hn;
                 for (size_t i = 0; i < job.segs.size(); ++i) {
                     const Seg& sg = job.segs[i];
+                    if (sg.s->verdict_on_) {
+                        sg.s->mtp_next_ = -1;
+                        continue;
+                    }
                     cudaMemcpyAsync(sg.s->h_last_, job_hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
                                     cudaMemcpyDeviceToDevice, stream_);
                     sg.s->mtp_next_ = sg.pos + sg.rows - 1;

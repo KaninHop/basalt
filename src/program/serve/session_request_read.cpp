@@ -200,7 +200,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     const int pb_rows = rt_.session().prefill_batch_rows();
     const bool batch_admit = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
-    if (req_verdict == 0 && pb_rows > 0 && batch_admit && to > at && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (pb_rows > 0 && batch_admit && to > at && next_block_ >= blocks_.size() && ppl == nullptr) {
         batch_first = true;
         defer_read = at;
         fold_p0 = at;

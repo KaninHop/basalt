@@ -57,6 +57,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     batch_dwm_any_ = false;
     batch_dwm_all_ = (v.n > 0);
     batch_verdict_any_ = false;
+    batch_verdict_all_ = (v.n > 0);
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -66,11 +67,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
         batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
         batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
-        batch_verdict_any_ = batch_verdict_any_ || s->verdict_on_;
+        const bool v_on = s->verdict_on_ && v.head[i] > 0;
+        batch_verdict_any_ = batch_verdict_any_ || v_on;
+        batch_verdict_all_ = batch_verdict_all_ && v_on && sg.rows == 1;
     }
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     key.push_back(batch_dwm_any_ ? (batch_dwm_all_ ? 1u : 2u) : 0u);
-    key.push_back(batch_verdict_any_ ? 1u : 0u);
+    key.push_back(batch_verdict_any_ ? (batch_verdict_all_ ? 1u : 2u) : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -109,8 +112,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (m_.verdict_loaded() && batch_verdict_any_) {
         uint8_t* vh = b.row_verdict_h + (size_t) slot * kTpRowTableCap;
         std::fill(vh, vh + v.w.rows, (uint8_t) 0);
-        for (const Seg& sg : segs_) {
-            const uint8_t on = sg.s->verdict_on_ ? 1u : 0u;
+        for (int i = 0; i < v.n; ++i) {
+            const Seg& sg = segs_[(size_t) i];
+            const uint8_t on = (sg.s->verdict_on_ && v.head[i] > 0) ? 1u : 0u;
             std::fill(vh + sg.row0, vh + sg.row0 + sg.rows, on);
         }
         cudaMemcpyAsync(b.row_verdict[0], vh, (size_t) v.w.rows, cudaMemcpyHostToDevice, stream_);
