@@ -1,5 +1,6 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/peer_graph_cache.hpp"
 
 #include <stdexcept>
 
@@ -317,6 +318,30 @@ struct PeerDirect::Impl {
         // Pass 2: launch every peer card's chain together.
         for (Side& s : sides) {
             auto it = s.graphs.find(rows);
+            if (it == s.graphs.end()) {
+                // Evict the least recently launched graph. Its buffers stay alive until the side's stream drains.
+                const auto drop_oldest = [&] {
+                    auto old = s.graphs.begin();
+                    for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
+                        if (j->second.used < old->second.used) old = j;
+                    core::OnDevice on(s.dev);
+                    cudaGraphExecDestroy(old->second.exec);
+                    cudaGraphDestroy(old->second.graph);
+                    s.graphs.erase(old);
+                };
+                const auto query_free = [&](size_t& free_b) {
+                    size_t total = 0;
+                    core::OnDevice on(s.dev);
+                    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                    return true;
+                };
+                evict_peer_graphs(s.graphs.size(), max_graphs, kGraphsKept, kGraphFloor, query_free, drop_oldest);
+                if (!build(s, rows, err)) return false;
+                it = s.graphs.find(rows);
+            }
             it->second.used = ++s.tick;
             core::OnDevice on(s.dev);
             if (const cudaError_t ce = cudaGraphLaunch(it->second.exec, s.stream); ce != cudaSuccess) {

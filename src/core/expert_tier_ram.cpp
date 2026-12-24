@@ -5,12 +5,14 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/region_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
@@ -205,6 +207,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
+            } else if (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) {
+                // Pure copies-only with no file spill: no GPU home is ever evicted to RAM and no file refill occurs.
+                spare_[(size_t) l] = -1;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
             }
@@ -212,23 +217,33 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+    // the layout: one span per layer, each with its swap spare (or exact bytes when spare_ is unused)
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * ((uint64_t) cover_ + extra_slot);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
+    // the mapping reaches the model's own cards only: an offloaded encoder/drafter card visible after them is no
+    // reader of the RAM tier (mapping a host VMM arena into it pressures its residency for nothing).
+    std::vector<int> host_devices;
+    host_devices.reserve(s_.gpus.cards.size());
+    for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
+    const bool scoped = !host_devices.empty();
+    const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
+    const std::vector<int>* scope = scoped ? &host_devices : nullptr;
+    const uint64_t card_slots = (uint64_t) cache_.mapped_bytes();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -238,8 +253,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
     int main_device = 0;
-    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
+    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    // Bounded registrations need the whole tier's ordered budget. Otherwise register each
+    // completed layer while the other workers are already reading the following layers.
+    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
+    if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
+        core::LoadItem::Completion ready;
+        if (pipeline) {
+            ready = std::make_shared<std::function<void()>>([this, l, main_device] {
+                auto& pin = ram_pins_[(size_t) l];
+                if (pin.registered_bytes || !pin.refused.empty()) return;
+                if (cudaSetDevice(main_device) == cudaSuccess)
+                    pin = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
+                else
+                    (void) cudaGetLastError();   // retry on the owning thread at land_ram
+            });
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
@@ -248,7 +278,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
+                it.ready = ready;
                 plan.add(it);
+                it.ready.reset();
                 it.host = nullptr;
             }
             if (!device_home.empty() && device_home[idx] >= 0) {
@@ -334,7 +366,7 @@ bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    init_sparse_down();
+    if (!init_sparse_down(err)) return false;
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -345,21 +377,21 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
-// Permute every RAM expert's MXFP4 down matrix column-major once before seeding card copies so CPU, GPU decode, and
-// prompt staging share one layout with no per-transfer unpermute.
-void ExpertTier::init_sparse_down() {
+// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
+// so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
+bool ExpertTier::init_sparse_down(std::string& err) {
     namespace kc = kernels::cpu;
     peer_sparse_down_.assign(peers_.size(), 0);
-    if (const char* e = std::getenv("BASALT_SPARSE_DOWN"); e && std::strcmp(e, "0") == 0) return;
-    if (!s_.sparse_down || n_layers_ <= 0) return;
-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+    if (const char* e = std::getenv("BASALT_SPARSE_DOWN"); e && std::strcmp(e, "0") == 0) return true;
+    if (!s_.sparse_down || n_layers_ <= 0) return true;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
-        if (f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
+        if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return;
+            return true;
     }
     if ((kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) && homes_.file == 0 && homes_.main == 0 && peers_.empty() &&
         !any_per_expert() && cover_ == n_expert_) {
@@ -378,11 +410,11 @@ void ExpertTier::init_sparse_down() {
         for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
                           n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        return;
+        return true;
     }
     // All-VRAM permanent homes path: permute W_down in place per SM120 card, leaving older peers (e.g. SM86 MMQ) row-major.
-    if (homes_.file != 0 || homes_.ram != 0 || any_per_expert() || direct_vram_ssd_) return;
-    if ((fmt_[0].down_off % 16u) != 0) return;
+    if (homes_.file != 0 || homes_.ram != 0 || any_per_expert() || direct_vram_ssd_) return true;
+    if ((fmt_[0].down_off % 16u) != 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
     size_t total_permuted = 0;
     int peers_on = 0;
@@ -433,6 +465,8 @@ void ExpertTier::init_sparse_down() {
                           sparse_down_ ? "on" : "off", peers_on, peers_.size(), total_permuted,
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
+    (void) err;
+    return true;
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
@@ -586,7 +620,13 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        if (ram_pins_.empty()) {
+            ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        } else {
+            for (size_t i = 0; i < ram_pins_.size(); ++i)
+                if (!ram_pins_[i].registered_bytes && ram_pins_[i].refused.empty())
+                    ram_pins_[i] = core::pin_ram(ram_allocations_[i], {}, false);
+        }
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;

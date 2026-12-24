@@ -73,6 +73,7 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
+    std::string adapter_name;   // adapter=NAME: the adapter this request runs with
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -101,6 +102,7 @@ Flow Request::parse() {
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "verdict") req_verdict = std::atoi(tok.c_str() + eq + 1);
             else if (key == "prefix_ck") req_prefix_ck = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "adapter") adapter_name = tok.substr(eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);
@@ -145,6 +147,12 @@ Flow Request::parse() {
     }
 
     if (req_verdict != 0) req_cvec = 0;   // Verdict-Nano always runs on base weights, never derisked
+    bool known = true;
+    req_adapter = runtime_.adapter_id(adapter_name, known);
+    if (!known) { std::printf("ERR adapter: no adapter has the name '%s'\n", adapter_name.c_str()); return Flow::next; }
+    req_decode_only = runtime_.adapter_decode_only(req_adapter);
+    decode_adapter_on = false;
+    neutral_snap.reset();
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
     const char* bad = nullptr;
     if (!std::isfinite(req_temperature) || req_temperature < 0.0f) bad = "temperature: a number >= 0";

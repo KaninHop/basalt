@@ -45,7 +45,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
                 stage(w, next + r0, n, pos0 + r0);
                 stage_slot = (int) ((stage_n_ - 1) % kStage);
             }
-            const int32_t* io_src = io_h_ + (size_t) stage_slot * 2 * kRows;
+            const int32_t* io_src = io_h_ + (size_t) stage_slot * 3 * w.R;
             if (!h_tp) {
                 for (int r = 1; r < N; ++r) {
                     TpWork& tw = chunk ? prompt_->tp_work(r) : b.tp_solo[r];
@@ -153,7 +153,7 @@ bool Session::history_flush(std::string& err) {
     const int E = g_.n_embd, rows = q.rows;
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + (size_t) slot * 2 * w.R;
+    int32_t* io = b.io_h + (size_t) slot * 3 * w.R;
     std::fill(io, io + 2 * w.R, 0);
     std::copy(q.tok.begin(), q.tok.end(), io);
     std::copy(q.pos.begin(), q.pos.end(), io + w.R);

@@ -62,6 +62,7 @@ Flow Request::read_prompt() {
         media_at = -1;
         media_prefix_at = -1;
         prompt_end_at = -1;
+        shared_at.clear();
         root_at = (runtime_.o.prompt_cache > 0 && req_prefix_ck > resume && req_prefix_ck < n - 1) ? req_prefix_ck : -1;
         limit_parts();
         at = read_from;
@@ -70,25 +71,18 @@ Flow Request::read_prompt() {
         turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                                               turn_checkpoint_at_last_token())
                                               : -1;
-        // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
-        // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
-        // next turn of the chat - finds the conversation without it
         turn_at = tail_role_boundary(ids, turn_at, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                      runtime_.o.tail_role_token);
-        // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
-        // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
-        // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
-        // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
-        // extra part costs.
         const auto system_root = [&](int64_t below) {
             return root_boundary(ids, below, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
                                  runtime_.o.system_role_token);
         };
         root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
-        // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
-        // end, and a stride where a boundary lies now stands for it.
         const auto& held = runtime_.checks;
-        if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
+        const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+            return is_stride(c) && (int64_t) c.ids.size() == resume;
+        });
+        if (resumed_stride) {
             const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
             if (root > resume) root_at = root;
             if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
@@ -96,18 +90,19 @@ Flow Request::read_prompt() {
                                    turn_checkpoint_at_last_token()) == resume)
                 runtime_.touch_check(resume, ConvCheckpoint::kTurnEnd);
         }
-        // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
         document_at = -1;
-        if (read_from >= 256 && !from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+        if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
             runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
             runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
             !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
-            runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints() &&
-            read_from == system_root(turn_at))
-            document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
-        // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
-        // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
-        // ends where the question begins.
+            runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
+            const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+            if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
+                document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
+                                                [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
+            else if (read_from >= 256 && read_from == system_root(turn_at))
+                document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
+        }
         media_at = -1;
         media_prefix_at = -1;
         if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
@@ -115,8 +110,6 @@ Flow Request::read_prompt() {
             while (end < n && is_pad(ids[(size_t) end])) ++end;
             const int64_t last = turn_at > 0 ? turn_at : n - 1;
             media_prefix_at = media_prefix_boundary(runtime_.req_imgs, std::max(resume, root_at), last);
-            // exactly where the picture's rows end: a model that reads a picture as one block of rows can stop a read only
-            // at a picture's edge
             if (end > std::max(resume, root_at) && end < last) media_at = end;
         }
         static const int64_t prompt_end_min = []() -> int64_t {
@@ -127,10 +120,17 @@ Flow Request::read_prompt() {
         if (runtime_.o.prompt_cache > 0 && prompt_end_min > 0 && n - 1 >= prompt_end_min && n - 1 > resume && turn_at != n - 1)
             prompt_end_at = n - 1;
         limit_parts();
+        shared_at = runtime_.shared_prompt_cuts(ids32);
+        for (int64_t& cut : shared_at) {
+            for (const auto& image : runtime_.req_imgs) {
+                int64_t end = image.start;
+                while (end < n && is_pad(ids[(size_t) end])) ++end;
+                if (cut > image.start && cut < end) cut = image.start;
+            }
+        }
+        std::sort(shared_at.begin(), shared_at.end());
+        shared_at.erase(std::unique(shared_at.begin(), shared_at.end()), shared_at.end());
         at = read_from;
-        // A long message also stops inside its text (stride_stops), so the same message with another ending resumes at the
-        // stop before the change instead of at the turn boundary before all of it. Only past the last picture, and never in
-        // a scored prompt, whose parts are its window's.
         stride_at.clear();
         if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
             const int64_t last = turn_at > 0 ? turn_at : n - 1;
@@ -141,7 +141,9 @@ Flow Request::read_prompt() {
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
+    stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
+    stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
@@ -170,6 +172,22 @@ Flow Request::read_prompt() {
     if (defer_read < 0)
         if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    if (!cancelled && req_decode_only) {
+        if (runtime_.o.prompt_cache > 0 && n > 1) {
+            runtime_.ckd_finish();
+            const ConvCheckpoint* existing = nullptr;
+            for (const ConvCheckpoint& c : runtime_.checks)
+                if ((int64_t) c.ids.size() == n - 1 && starts_with(c.ids, c.imgs)) { existing = &c; break; }
+            if (existing != nullptr) {
+                neutral_snap = *existing;
+            } else {
+                ConvCheckpoint snap;
+                if (capture_neutral_snap(n - 1, snap)) neutral_snap = std::move(snap);
+            }
+        }
+        set_adapter(req_adapter);
+        decode_adapter_on = true;
+    }
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
