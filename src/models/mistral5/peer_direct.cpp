@@ -493,9 +493,6 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     // each peer card's
     for (Impl::Side& s : p.sides) {
         core::OnDevice on(s.dev);
-        // During overlap a decode send must be able to run between waves of the peer's prompt GEMM.
-        int highest = 0;
-        cudaDeviceGetStreamPriorityRange(nullptr, &highest);
         const size_t pairs = p.pcap;
         ok = p.take(s.bufs, s.go, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(s.bufs, s.last, (size_t) p.n_moe, why) &&
              p.take(s.bufs, s.tab, tab_n, why) && p.take(s.bufs, s.ptr, pairs, why) && p.take(s.bufs, s.ids, (size_t) p.n_moe * pairs, why) &&
@@ -510,7 +507,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             cudaMemset(s.ng, 0, 4) != cudaSuccess || cudaMemset(s.exq, 0, q8) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &s.lost, p.lost_h, 0) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.returned, cudaEventDisableTiming) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&s.stream, cudaStreamNonBlocking, highest) != cudaSuccess) {
+            cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             why = "cannot set up the peer card's words";
             return nullptr;

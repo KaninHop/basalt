@@ -104,8 +104,7 @@ the merge, so a wait for a future layer cannot block prompt collectives. If the 
 prefill and decode. Verdict uses the same prompt path and scores the final row without building draft history.
 
 With multiple slots and GPU-resident experts, Mistral 5 initializes the second lane and loads its peer prompt
-kernels before serving. It releases the temporary prompt workspace after warm-up. Peer decode runs at high
-stream priority so it can advance between waves of prompt kernels. With peer experts the experimental
+kernels before serving. It releases the temporary prompt workspace after warm-up. With peer experts the experimental
 `MISTRAL5_TP_GRAPH` and `MISTRAL5_TP_BATCH_GRAPH` overrides fall back to eager TP decode. A separate peer
 chain needs sends from the active window and can be stranded by a failed graph capture.
 
