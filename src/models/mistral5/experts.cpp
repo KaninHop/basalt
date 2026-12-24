@@ -63,7 +63,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
-    int prompt_tables = 0;
+    std::atomic<int> prompt_tables{0};
     bool prefill_overlap = false;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
@@ -369,7 +369,7 @@ struct TierExperts::Impl {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
-                if (!prompt_tables) tier->promote(l, lk);
+                if (prompt_tables.load(std::memory_order_acquire) == 0) tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
@@ -616,8 +616,8 @@ void TierExperts::settle_rows(int row0, int kept) {
 }
 
 void TierExperts::set_prefill_overlap(bool on) { impl_->prefill_overlap = on; }
-void TierExperts::retain_prompt_tables() { ++impl_->prompt_tables; }
-void TierExperts::release_prompt_tables() { --impl_->prompt_tables; }
+void TierExperts::retain_prompt_tables() { impl_->prompt_tables.fetch_add(1, std::memory_order_acq_rel); }
+void TierExperts::release_prompt_tables() { impl_->prompt_tables.fetch_sub(1, std::memory_order_acq_rel); }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;

@@ -457,7 +457,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     if (ok) ok = check(err);
     ex->issue_copies();
     ex->end_window(rows, stream_);
-    head_exact_ = head == 0 || !vhead;
+    head_exact_ = head == 0 || m_.tp_size() > 1 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
