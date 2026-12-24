@@ -81,6 +81,25 @@ for no head on them, so a window made only of such rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
 first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 
+## Prompt reads alongside generation
+
+A model that supports ragged prefill advertises its row and lane limits. The scheduler packs reading slots up to
+their next checkpoint and keeps ready decoders separate. With decoding active it estimates milliseconds per row
+separately for ordinary chat, long-context chat and Verdict. Each estimate uses the latest substantial chunks to
+aim for about 90 ms of work, or 135 ms during overlap, in multiples of 64 rows. Short tails leave the estimate alone. A fixed mixed row
+budget overrides the estimate. Reproducible runs use the fixed planner.
+
+The first prefill request can carry a synchronous `decode_beside` callback. Only the serving thread calls it, and
+only for decoders whose next verify and draft can run without growing the KV allocation. Completed slots leave the
+set immediately. The scheduler charges concurrent windows at their measured standalone cost and bounds any
+extra burst to 15% of the chunk time. Admission runs again after the chunk.
+
+Mistral 5 with sharded TP caches can give the prompt to a worker with separate streams, collectives, staging and
+scratch. Each rank waits for setup on the main stream and signals completion before that stream reads prompt
+outputs for draft history. Concurrent decode dispatches each peer layer after the send event and joins it before
+the merge, so a wait for a future layer cannot block prompt collectives. If the lane is unavailable or expert placement could change, the same planner interleaves
+prefill and decode. Verdict uses the same prompt path and scores the final row without building draft history.
+
 ## Shared code and what a model provides
 
 Shared code never names a model (`tools/check_model_layering.sh`).

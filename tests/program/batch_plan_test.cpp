@@ -822,6 +822,31 @@ int run_batch_plan_test() {
               "plan_ragged_single_lane: force_chat_turn without waiting chat still serves Verdict");
     }
 
+    {
+        using basalt::program::serve::PrefillPacer;
+        PrefillPacer pace;
+        pace.observe(32, 500);
+        pace.observe(512, 0);
+        check(pace.limit(512) == 512, "mixed prefill ignores tails and invalid timings");
+        pace.observe(512, 180);
+        check(pace.limit(512) == 256, "mixed prefill reduces a slow chunk");
+        pace.observe(512, 20);
+        check(pace.limit(512) == 320, "mixed prefill smooths a fast sample");
+        pace.observe(256, 5000);
+        check(pace.limit(1024) == 128, "mixed prefill bounds stalls");
+        PrefillPacer beside;
+        beside.observe(512, 90, true);
+        check(beside.limit(512) == 768, "mixed prefill allows a longer chunk while generation advances");
+        using basalt::program::serve::remaining_decode_credit;
+        check(remaining_decode_credit(50, 100, 90, 20) == 15 && remaining_decode_credit(30, 100, 80, 25) == 5 &&
+                  remaining_decode_credit(10, 100, 80, 20) == 0 && remaining_decode_credit(50, 100, 70, 0) == 0,
+              "overlap charges independent decoder cost and bounds catch-up");
+        PrefillPacer fast;
+        fast.observe(512, 20);
+        check(fast.limit(256) == 512 && fast.limit(512) == 1024 && fast.limit(1024) == 1024,
+              "mixed prefill respects long-context and normal ceilings");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

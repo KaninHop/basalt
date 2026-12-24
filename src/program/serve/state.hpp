@@ -605,7 +605,9 @@ public:
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     double pp_decode_budget_ms_ = 0.0;   ///< remaining decode-burst ms earned after the last mixed prefill chunk
-    double pp_last_prefill_ms_ = 0.0;    ///< wall ms of the last mixed prefill_batch() chunk
+    PrefillPacer pp_chat_, pp_long_, pp_verdict_;
+    bool pp_overlap_logged_[2] = {};
+    std::vector<double> decode_window_ms_;   ///< uncontended cost by number of active decoders
     int verdict_prefill_streak_ = 0;     ///< consecutive Verdict-only prefill rounds while chat prefill waited
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
@@ -619,6 +621,7 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    bool batch_round_impl(const std::vector<int>* decode_only);
     /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
     bool pipeline_slot_inflight(int b) const;
     /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.

@@ -66,6 +66,7 @@ PromptPath::PromptPath(Mistral5Model& m, int max_chunk_override, bool extra_lane
 cudaStream_t PromptPath::lane_tp_stream(int r) const { return tp_streams_ ? tp_streams_[r] : m_.tp_stream(r); }
 
 PromptPath::~PromptPath() {
+    if (began_ && m_.tp_sdsa_sharded()) m_.experts()->release_prompt_tables();
     close_peer_ep();
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
@@ -652,6 +653,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    if (m_.tp_sdsa_sharded()) m_.experts()->retain_prompt_tables();
     began_ = true;
     return true;
 }
@@ -668,6 +670,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     cudaStreamSynchronize(copy_);
     close_peer_ep();
     free_all();
+    if (m_.tp_sdsa_sharded()) m_.experts()->release_prompt_tables();
     return extra_lane_ ? true : restore_tier(st, err, boundary_);
 }
 

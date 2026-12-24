@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1817,24 +1818,24 @@ struct PrefillPool {
     size_t active = 0;
     size_t remaining = 0;
     bool stop = false;
-    const std::function<void(size_t)>* fn = nullptr;
+    // The caller may pass a temporary. Keep the callable alive until every worker has returned.
+    std::function<void(size_t)> fn;
+    std::exception_ptr failure;
 
     void worker(size_t wi) {
         uint64_t my_gen = 0;
         for (;;) {
-            const std::function<void(size_t)>* task = nullptr;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return stop || (my_gen != gen && wi < active); });
                 if (stop) break;
                 my_gen = gen;
-                task = fn;
             }
-            if (task) {
-                try {
-                    (*task)(wi);
-                } catch (...) {
-                }
+            try {
+                fn(wi);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!failure) failure = std::current_exception();
             }
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -1853,7 +1854,8 @@ struct PrefillPool {
         }
         {
             std::lock_guard<std::mutex> lk(mu);
-            fn = &f;
+            fn = f;
+            failure = nullptr;
             active = count;
             remaining = count;
             ++gen;
@@ -1866,6 +1868,7 @@ struct PrefillPool {
         done_cv.wait(lk, [&] { return remaining == 0; });
         fn = nullptr;
         active = 0;
+        if (failure) std::rethrow_exception(failure);
     }
 
     ~PrefillPool() {

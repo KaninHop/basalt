@@ -34,6 +34,9 @@ public:
     /// Has every peer card's chain for a window of `rows` rows queued by a thread of its own (the launches may wait on the
     /// cards, which the caller's thread must not: it serves the doorbell); `settle` waits until they are queued.
     bool post(int rows, std::string& err);
+    /// While a prompt shares these devices, queue each layer only once its send is on the main stream.
+    void launch_layer(int layer, int rows, cudaStream_t main);
+    void join_layer(int layer, cudaStream_t main);
     bool settle(std::string& err);
     /// True when every peer card already holds a built graph for `rows`.
     bool cached(int rows) const;

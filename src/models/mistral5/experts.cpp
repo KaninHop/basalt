@@ -63,6 +63,8 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    int prompt_tables = 0;
+    bool prefill_overlap = false;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     int layers_per_event = 1;
@@ -367,7 +369,7 @@ struct TierExperts::Impl {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
-                tier->promote(l, lk);
+                if (!prompt_tables) tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
@@ -511,6 +513,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
 bool TierExperts::launch_peers(int rows, std::string& err) {
     Impl& p = *impl_;
     if (!p.pd || rows > p.pd->rows()) return true;
+    if (p.prefill_overlap) {
+        p.direct_on = true;
+        return true;
+    }
     const bool need_build = !p.pd->cached(rows);
     if (failed(err) || !p.pd->post(rows, err)) return false;   // queued by a thread of its own while this one launches the window
     if (need_build && !p.pd->settle(err)) return false;        // finish graph builds before body_tp queues events on peer devices
@@ -520,7 +526,10 @@ bool TierExperts::launch_peers(int rows, std::string& err) {
 
 void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (p.direct_on && l < p.pd->layers()) mistral5::peer_send(p.pd->link(l), ids, x, rows, p.k, p.width, stream);
+    if (p.direct_on && l < p.pd->layers()) {
+        mistral5::peer_send(p.pd->link(l), ids, x, rows, p.k, p.width, stream);
+        if (p.prefill_overlap) p.pd->launch_layer(l, rows, stream);
+    }
 }
 
 bool TierExperts::peer_send_compressed() const {
@@ -530,8 +539,10 @@ bool TierExperts::peer_send_compressed() const {
 
 void TierExperts::peer_send_q8(int l, int rows, const void* exq, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (p.direct_on && l < p.pd->layers())
+    if (p.direct_on && l < p.pd->layers()) {
         mistral5::peer_send_q8(p.pd->link(l), ids, exq, rows, p.k, (p.width / 32) * 36, stream);
+        if (p.prefill_overlap) p.pd->launch_layer(l, rows, stream);
+    }
 }
 
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
@@ -556,6 +567,7 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
+    if (p.prefill_overlap && p.direct_on && l < p.pd->layers()) p.pd->join_layer(l, stream);
     moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
               p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
@@ -602,6 +614,10 @@ void TierExperts::settle_rows(int row0, int kept) {
     if (!p.off || p.log_rows <= 0) return;
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
+
+void TierExperts::set_prefill_overlap(bool on) { impl_->prefill_overlap = on; }
+void TierExperts::retain_prompt_tables() { ++impl_->prompt_tables; }
+void TierExperts::release_prompt_tables() { --impl_->prompt_tables; }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;

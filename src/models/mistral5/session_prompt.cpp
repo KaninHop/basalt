@@ -11,6 +11,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -284,6 +285,18 @@ int Session::prefill_batch_lanes() const {
     return prefill_batch_rows() > 0 ? m_.prefill_streams_config() : 1;
 }
 
+bool Session::can_decode_beside(int64_t pos) const {
+    // Include the draft following the accepted window. A KV allocation can evict the live prompt lane.
+    const int64_t end = pos + 2 * max_window();
+    if (!m_.tp_sdsa_sharded() || end > m_.context() || m_.tier()->closed_wanted(0)) return false;
+    if (end <= backed_) return true;
+    if (pk_.growth(end)) return false;
+    const int n = m_.tp_size();
+    for (int r = 0; r < n; ++r)
+        if (tp_sdsa_pk_[r].growth((end + n - 1) / n)) return false;
+    return true;
+}
+
 void Session::between_requests() {
     end_prompt();
 }
@@ -498,13 +511,20 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             for (int r = 0; r < N; ++r)
                 j0.kv_h[r] = b.tp_row_kv_h[r] + (size_t) slot0 * 2 * (size_t) Ls_alloc * kTpRowTableCap;
             j0.dwm_h = b.row_dwm_h + (size_t) slot0 * kTpRowTableCap;
-            fill_job(j0, wave_bins[0]);
             jobs.push_back(std::move(j0));
         }
 
-        for (size_t p = 1; p < wave_bins.size(); ++p) {
+        // Prompt tables pin the expert homes, including staged RAM weights. File refills and
+        // loans can change their backing, so keep those on the interleaved path.
+        auto* tier = m_.tier();
+        const char* graphs = std::getenv("MISTRAL5_TP_GRAPH");
+        const bool try_beside = reqs[0].decode_beside && max_lanes > 1 && wave_bins.size() == 1 &&
+            next_wave.empty() && (!graphs || !std::atoi(graphs)) && !m_.vram_loan() && !tier->lent_bytes() &&
+            tier->main_card_homes() > 0 && !tier->reads_open() && !tier->closed_wanted(0);
+        for (size_t p = try_beside ? 0 : 1; p < wave_bins.size(); ++p) {
+            const int lane = p == 0 ? 1 : (int) p;
             std::string lerr;
-            PrefillLane* pl = m_.ensure_prefill_lane((int) p, lane_cap, lerr);
+            PrefillLane* pl = m_.ensure_prefill_lane(lane, lane_cap, lerr);
             bool win_p = false;
             if (!pl || !pl->prompt->begin(pl->st[0], wave_rows[p], win_p, lerr) || win_p ||
                 wave_rows[p] > pl->prompt->chunk_rows()) {
@@ -512,13 +532,14 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                     std::string ee;
                     (void) pl->prompt->end(pl->st[0], ee);
                 }
-                for (int idx : wave_bins[p]) next_wave.push_back(idx);
+                if (p != 0)
+                    for (int idx : wave_bins[p]) next_wave.push_back(idx);
                 continue;
             }
             LaneJob jp;
-            jp.lane_idx = (int) p;
+            jp.lane_idx = lane;
             jp.lane_ptr = pl;
-            jp.ctx.lane = (int) p;
+            jp.ctx.lane = lane;
             jp.ctx.prompt = pl->prompt.get();
             jp.ctx.tp_ar = pl->tp_ar.get();
             for (int r = 0; r < N; ++r) jp.ctx.st[r] = pl->st[r];
@@ -533,13 +554,22 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             jp.kv_h_layers = Ls;
             for (int r = 0; r < N; ++r) jp.kv_h[r] = pl->tp_row_kv_h[r];
             jp.dwm_h = pl->row_dwm_h;
-            fill_job(jp, wave_bins[p]);
+            if (p == 0) jobs.clear();
+            if (p != 0) fill_job(jp, wave_bins[p]);
             jobs.push_back(std::move(jp));
         }
 
+        fill_job(jobs.front(), wave_bins.front());
         // Re-bind ctx.segs pointers after vector growth.
         for (LaneJob& job : jobs) job.ctx.segs = &job.segs;
 
+        const bool beside = jobs.front().lane_idx != 0;
+        const size_t first_worker = beside ? 0 : 1;
+        const bool parallel = jobs.size() > first_worker;
+        static const bool lane_event_sync = []() {
+            const char* e = std::getenv("MISTRAL5_LANE_EVENT_SYNC");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
         auto exec_job = [&](LaneJob& job) {
             try {
                 cudaSetDevice(m_.tp_dev(0));
@@ -610,11 +640,7 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
                 body_tp_ctx(ctx, w, rows, 0, 0, /*window=*/false);
                 ctx.prompt->use(0);
 
-                static const bool lane_event_sync = []() {
-                    const char* e = std::getenv("MISTRAL5_LANE_EVENT_SYNC");
-                    return !e || std::strcmp(e, "0") != 0;
-                }();
-                if (jobs.size() > 1) {
+                if (parallel) {
                     if (lane_event_sync) {
                         if (job.lane_idx > 0 && job.lane_ptr) {
                             for (int r = 0; r < N; ++r) {
@@ -650,16 +676,12 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             }
         };
 
-        static const bool lane_event_sync = []() {
-            const char* e = std::getenv("MISTRAL5_LANE_EVENT_SYNC");
-            return !e || std::strcmp(e, "0") != 0;
-        }();
         // Ensure settle() / prompt_->begin() work enqueued on Lane 0 streams is visible to extra lanes.
-        if (jobs.size() > 1) {
+        if (parallel) {
             if (lane_event_sync) {
                 for (int r = 0; r < N; ++r) {
                     cudaSetDevice(m_.tp_dev(r));
-                    for (size_t p = 1; p < jobs.size(); ++p) {
+                    for (size_t p = first_worker; p < jobs.size(); ++p) {
                         PrefillLane* pl = jobs[p].lane_ptr;
                         cudaEventRecord(pl->pre_ev[r], m_.tp_stream(r));
                         cudaStreamWaitEvent(pl->st[r], pl->pre_ev[r], 0);
@@ -675,20 +697,40 @@ model::Result Session::prefill_batch(model::ModelSession* const* sessions, const
             }
         }
 
-        // Run lanes concurrently via persistent pool: lanes 1..K-1 on pool workers, lane 0 on main thread.
-        if (jobs.size() > 1)
-            m_.prefill_pool_start(jobs.size() - 1, [&](size_t wi) { exec_job(jobs[wi + 1]); });
-        exec_job(jobs[0]);
-        if (jobs.size() > 1) m_.prefill_pool_wait();
+        std::atomic<bool> submitted{false};
+        if (parallel)
+            m_.prefill_pool_start(jobs.size() - first_worker, [&](size_t wi) {
+                exec_job(jobs[wi + first_worker]);
+                if (beside) submitted.store(true, std::memory_order_release);
+            });
+        try {
+            if (beside) {
+                struct Overlap {
+                    TierExperts* experts;
+                    explicit Overlap(TierExperts* e) : experts(e) { experts->set_prefill_overlap(true); }
+                    ~Overlap() { experts->set_prefill_overlap(false); }
+                } overlap(m_.experts());
+                // A recorded event can still refer to the previous wave until the worker submits this one.
+                while (reqs[0].decode_beside()) {
+                    if (!submitted.load(std::memory_order_acquire)) continue;
+                    if (!lane_event_sync || !jobs[0].err.empty() ||
+                        cudaEventQuery(jobs[0].lane_ptr->done_ev[0]) != cudaErrorNotReady) break;
+                }
+            } else exec_job(jobs[0]);
+        } catch (...) {
+            if (parallel) m_.prefill_pool_wait();
+            throw;
+        }
+        if (parallel) m_.prefill_pool_wait();
 
         for (const LaneJob& job : jobs) {
             if (!job.err.empty()) return {model::Status::Error, "mistral5: " + job.err};
         }
 
-        if (jobs.size() > 1 && lane_event_sync) {
+        if (parallel && lane_event_sync) {
             for (int r = 0; r < N; ++r) {
                 cudaSetDevice(m_.tp_dev(r));
-                for (size_t p = 1; p < jobs.size(); ++p) {
+                for (size_t p = first_worker; p < jobs.size(); ++p) {
                     cudaStreamWaitEvent(m_.tp_stream(r), jobs[p].lane_ptr->done_ev[r], 0);
                 }
             }

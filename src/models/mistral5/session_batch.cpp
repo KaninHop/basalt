@@ -57,6 +57,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     batch_dwm_any_ = false;
     batch_dwm_all_ = (v.n > 0);
     batch_verdict_any_ = false;
+    batch_verdict_compact_ = true;
     batch_verdict_all_ = (v.n > 0);
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
@@ -67,6 +68,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
         batch_dwm_any_ = batch_dwm_any_ || s->dwm_on_;
         batch_dwm_all_ = batch_dwm_all_ && s->dwm_on_;
+        if (s->verdict_on_ && v.head[i] != 1) batch_verdict_compact_ = false;
         const bool v_on = s->verdict_on_ && v.head[i] > 0;
         batch_verdict_any_ = batch_verdict_any_ || v_on;
         batch_verdict_all_ = batch_verdict_all_ && v_on && sg.rows == 1;
@@ -330,7 +332,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
         return;
     }
     const size_t V = (size_t) g_.n_vocab;
-    if (verdict_on_ && h == 1) {
+    if (verdict_on_ && h == 1 && static_cast<Session*>(v.ss[0])->batch_verdict_compact_) {
         const int vrow = sg.row0 + sg.rows - 1;
         if (r.logits) {
             BatchScratch& bs = m_.batch();
@@ -365,7 +367,8 @@ bool Session::batch_draw_rows(const model::BatchView& v) {
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-        if (static_cast<Session*>(v.ss[i])->verdict_compact_) return false;
+        // The driver decides before batch_take updates each slot's compact output.
+        if (static_cast<Session*>(v.ss[i])->verdict_on_) return false;
         if (v.head[i] != 1 || sg.rows != 1 || sg.row0 != s0.row0 + i || r.sampling == nullptr ||
             (r.history != nullptr && r.history_len > 0))
             return false;

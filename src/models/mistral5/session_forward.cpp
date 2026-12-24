@@ -1044,10 +1044,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];
                     BatchScratch& bs = m_.batch();
-                    bool compact_ok = true;
-                    for (const Seg& sg : segs_)
-                        if (sg.s->verdict_on_ && sg.head != 1) { compact_ok = false; break; }
-                    if (compact_ok) {
+                    if (batch_verdict_compact_) {
                         verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
                                              bs.verdict_picks, vmask0, stream_);
                         cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
@@ -2043,10 +2040,7 @@ void Session::body_tp_ctx(TpRunCtx& ctx, Work& w, int rows, int head, int64_t ke
                 }
                 if (verdict_any) {
                     const VerdictRankWeights& vr = m_.verdict().rank[0];
-                    bool compact_ok = true;
-                    for (const Seg& sg : segs)
-                        if (sg.s->verdict_on_ && sg.head != 1) { compact_ok = false; break; }
-                    if (compact_ok) {
+                    if (batch_verdict_compact_) {
                         verdict_head_compact(w.hn, vr.head, vr.letters, kVerdictLetters, rows, E, bs.verdict_logits,
                                              bs.verdict_picks, vmask_of(0), st[0]);
                         cudaMemcpyAsync(bs.verdict_logits_h, bs.verdict_logits,
@@ -2122,7 +2116,9 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
                              bool* compact) {
     if (verdict_compact_) {
         const bool greedy_ok = rows == 1 && !draws_.bias() && (r.history == nullptr || r.history_len == 0) &&
-                               (!r.sampling || r.sampling->greedy || r.sampling->temperature <= 0.0f);
+                               (!r.sampling || ((r.sampling->greedy || r.sampling->temperature <= 0.0f) &&
+                                                r.sampling->think_temperature <= 0.0f && !r.sampling->allow_mask &&
+                                                !r.sampling->logit_bias && !r.sampling->top_ids));
         if (greedy_ok) {
             bk::SamplerParams sp;
             if (r.sampling) sp = *r.sampling;

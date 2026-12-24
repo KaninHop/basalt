@@ -191,6 +191,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    // Only on the first request. Run one ready decode window on the caller thread while a disjoint
+    // lane reads the prompt. Return false when no further window can be run safely.
+    std::function<bool()> decode_beside;
     int prefill_lane = -1;               ///< optional caller-assigned lane index (0..lanes-1) for prefill_batch; -1 = auto-pack
 };
 
@@ -230,6 +233,8 @@ public:
     virtual int prefill_batch_rows() const { return 0; }
     /// Number of concurrent disjoint prefill lanes supported by prefill_batch() (default 1).
     virtual int prefill_batch_lanes() const { return 1; }
+    /// Can this decoder run a window and draft without disturbing an active prompt lane?
+    virtual bool can_decode_beside(int64_t /*pos*/) const { return false; }
     /// Ragged concurrent prefill across `n` sessions in one batched forward pass (no head logits).
     /// Each `reqs[i]` carries `tokens`, `n_tokens`, `pos` for `sessions[i]`.
     /// Default falls back to serial prefill_chunk().

@@ -588,6 +588,35 @@ inline int mixed_prefill_decode_budget(int env_budget, int64_t max_read_pos, int
     return 512;
 }
 
+// Keep mixed chunks near one interactive decode gap. Only sample substantial chunks:
+// the fixed cost of a short tail or a prefix boundary would bias the next request.
+struct PrefillPacer {
+    double ms_per_row = 0;
+    bool concurrent = false;
+
+    void observe(int rows, double ms, bool overlapped = false) {
+        if (rows < 128 || !(ms > 0)) return;
+        concurrent = overlapped;
+        const double sample = ms / rows;
+        ms_per_row = ms_per_row > 0 ? 0.75 * ms_per_row + 0.25 * sample : sample;
+    }
+
+    int limit(int initial) const {
+        if (!(ms_per_row > 0)) return initial;
+        const int ceiling = std::min(1024, initial * 2);
+        // With a live second lane, generation can advance inside the chunk.
+        const double target = std::min<double>(ceiling, (concurrent ? 135.0 : 90.0) / ms_per_row);
+        return std::clamp(64 * (int) (target / 64 + 0.5), 128, ceiling);
+    }
+};
+
+// Charge overlap at the cost of the same decoder batch running alone. Charging its full
+// elapsed time also charges the prompt work it waited for. Bound catch-up to protect reads.
+inline double remaining_decode_credit(double budget, double chunk_ms, double elapsed, double standalone) {
+    if (!(standalone > 0)) return std::max(0.0, budget - elapsed);
+    return std::clamp(budget - std::min(elapsed, standalone), 0.0, 0.15 * chunk_ms);
+}
+
 struct RaggedSlotInfo {
     int avail = 0;
     int64_t pos = 0;

@@ -81,6 +81,10 @@ public:
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    // A live TP prompt holds device and pinned RAM addresses across decode windows.
+    void set_prefill_overlap(bool on);
+    void retain_prompt_tables();
+    void release_prompt_tables();
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

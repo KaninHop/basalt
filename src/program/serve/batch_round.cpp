@@ -238,6 +238,12 @@ bool Runtime::batch_round() {
         Runtime& rt;
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
     } const round_out{*this};
+    return batch_round_impl(nullptr);
+}
+
+// A decode-only invocation consumes an already admitted set of slots. It never polls commands,
+// replans prefill, touches its caller's burst credit or re-enters the split pipeline.
+bool Runtime::batch_round_impl(const std::vector<int>* decode_only) {
     const auto failed = [&](const std::string& m) {
         basalt::log::error("basalt serve", "%s", m.c_str());
         std::printf("ERR %s\n", m.c_str());
@@ -403,7 +409,7 @@ bool Runtime::batch_round() {
     };
 
     // Steady-state split-pipeline continuation: an earlier microbatch is already running stage 1 on card 1.
-    if (split_pipe_ && split_pipe_->has_inflight()) {
+    if (!decode_only && split_pipe_ && split_pipe_->has_inflight()) {
         std::vector<int> avail;
         bool any_reading = false;
         for (int b = 0; b < (int) bs.size(); ++b) {
@@ -489,7 +495,8 @@ bool Runtime::batch_round() {
 
     std::vector<int> act;
     bool any_reading = false;
-    for (int b = 0; b < (int) bs.size(); ++b) {
+    if (decode_only) act = *decode_only;
+    else for (int b = 0; b < (int) bs.size(); ++b) {
         // a stopped request ends before another window feeds a token: the solo loop ends at the window boundary the same
         // way, so what the slot keeps is the tokens its client saw (the client continues the conversation from there)
         if (bs[(size_t) b].active && bs[(size_t) b].stop) {
@@ -508,7 +515,7 @@ bool Runtime::batch_round() {
     }
     if (act.empty()) return true;
     bool deduct_pp_burst = false;
-    if (!any_reading) pp_decode_budget_ms_ = 0.0;
+    if (!decode_only && !any_reading) pp_decode_budget_ms_ = 0.0;
     // Ragged multi-slot concurrent prefill phase (for models exposing prefill_batch_rows() > 0).
     if (any_reading) {
         const int pb_cap = slot_session(act[0]).prefill_batch_rows();
@@ -635,6 +642,15 @@ bool Runtime::batch_round() {
                 std::vector<int> alloc(nr, 0);
                 std::vector<int> slot_lane(nr, 0);
                 bool chunk_verdict_only = false;
+                const bool prioritize_verdict = any_verdict_reading && !force_chat_turn;
+                const bool adaptive = !decoding_slots.empty() && !o.reproducible && ragged_decode_budget_env == 0;
+                PrefillPacer& chat = has_long_nv_reading ? pp_long_ : pp_chat_;
+                int adaptive_cap = pb_cap;
+                if (adaptive) {
+                    const int initial = has_long_nv_reading ? 256 : 512;
+                    const int limit = prioritize_verdict ? pp_verdict_.limit(1024) : chat.limit(initial);
+                    adaptive_cap = std::min(pb_cap, limit);
+                }
                 if (active_lanes == 1) {
                     std::vector<RaggedSlotInfo> infos(nr);
                     for (size_t i = 0; i < nr; ++i) {
@@ -642,7 +658,8 @@ bool Runtime::batch_round() {
                         infos[i] = {sched_avail[i], sl.p, sl.verdict};
                     }
                     const RaggedSingleLanePlan plan = plan_ragged_single_lane(
-                        infos, !decoding_slots.empty(), pb_cap, ragged_decode_budget_env,
+                        infos, !decoding_slots.empty(), adaptive_cap,
+                        adaptive && !prioritize_verdict ? adaptive_cap : ragged_decode_budget_env,
                         verdict_mixed_budget, ragged_long_ctx, force_chat_turn);
                     alloc = plan.alloc;
                     chunk_verdict_only = plan.verdict_only;
@@ -720,11 +737,30 @@ bool Runtime::batch_round() {
                         slot_session(b).set_verdict(bs[(size_t) b].verdict);
                         if (!bs[(size_t) b].verdict) chunk_verdict_only = false;
                     }
+                    double beside_ms = 0, standalone_ms = 0;
+                    bool decode_ok = true;
+                    bool overlapped = false;
+                    if (pb_lanes > 1 && !decoding_slots.empty() && !o.reproducible) {
+                        preqs.front().decode_beside = [&] {
+                            if (!decode_ok || decoding_slots.empty() || beside_ms >= 100.0) return false;
+                            for (int b : decoding_slots)
+                                if (!slot_session(b).can_decode_beside(bs[(size_t) b].p)) return false;
+                            const auto start = Clock::now();
+                            overlapped = true;
+                            if (decoding_slots.size() < decode_window_ms_.size())
+                                standalone_ms += decode_window_ms_[decoding_slots.size()];
+                            decode_ok = batch_round_impl(&decoding_slots);
+                            beside_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                            std::erase_if(decoding_slots, [&](int b) { return !bs[(size_t) b].active; });
+                            return decode_ok && !decoding_slots.empty();
+                        };
+                    }
                     const Clock::time_point pt0 = Clock::now();
                     const basalt::model::Result pr = ss[0]->prefill_batch(ss.data(), preqs.data(), (int) run_slots.size());
                     const Clock::time_point pt1 = Clock::now();
                     const double batch_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
-                    gap_work_ms += batch_ms;
+                    gap_work_ms += std::max(0.0, batch_ms - beside_ms);
+                    if (!decode_ok) return false;
                     if (pr.status == basalt::model::Status::Refused) {
                         basalt::log::warn("basalt serve",
                                           "ragged prefill refused (%s); falling back to decode windows for this round",
@@ -808,7 +844,8 @@ bool Runtime::batch_round() {
                                 break;
                             }
                         if (!decoding_slots.empty() && still_reading) {
-                            pp_last_prefill_ms_ = batch_ms;
+                            if (adaptive)
+                                (chunk_verdict_only ? pp_verdict_ : chat).observe((int) batch_toks, batch_ms, overlapped);
                             pp_decode_budget_ms_ = chunk_verdict_only
                                                        ? mixed_decode_burst_ms(batch_ms, verdict_decode_ratio,
                                                                                verdict_decode_min_ms, verdict_decode_max_ms)
@@ -818,8 +855,21 @@ bool Runtime::batch_round() {
                         } else {
                             pp_decode_budget_ms_ = 0.0;
                         }
-                        if (chunk_verdict_only && has_nv_reading) ++verdict_prefill_streak_;
+                        int chat_rows = 0;
+                        for (size_t i = 0; i < nr; ++i)
+                            if (!bs[(size_t) sched_slots[i]].verdict) chat_rows += alloc[i];
+                        if (any_verdict_reading && has_nv_reading && chat_rows < 64 && !force_chat_turn)
+                            ++verdict_prefill_streak_;
                         else verdict_prefill_streak_ = 0;
+                        if (overlapped) {
+                            if (!pp_overlap_logged_[chunk_verdict_only]) {
+                                basalt::log::info("basalt batch", "%s prefill (%lld rows, %.1f ms) ran alongside %.1f ms of decode",
+                                                  chunk_verdict_only ? "Verdict" : "chat", (long long) batch_toks, batch_ms, beside_ms);
+                                pp_overlap_logged_[chunk_verdict_only] = true;
+                            }
+                            pp_decode_budget_ms_ = remaining_decode_credit(pp_decode_budget_ms_, batch_ms, beside_ms, standalone_ms);
+                            return true;   // re-admit decoders after advancing them beside this chunk
+                        }
                         if (decoding_slots.empty()) return true;
                         act = std::move(decoding_slots);
                         any_reading = false;
@@ -1058,7 +1108,7 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
+        if (!decode_only && dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
             const double obs_ms = win_ms - ss[0]->window_capture_ms();
             if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
         }
@@ -1128,8 +1178,14 @@ bool Runtime::batch_round() {
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
+    if (decode_only) return true;
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+    if (!any_reading && !o.reproducible && slot_session(act[0]).prefill_batch_lanes() > 1) {
+        if (decode_window_ms_.size() <= act.size()) decode_window_ms_.resize(act.size() + 1);
+        double& cost = decode_window_ms_[act.size()];
+        cost = cost > 0 ? 0.875 * cost + 0.125 * round_ms : round_ms;
+    }
     if (bandits && !any_reading) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;

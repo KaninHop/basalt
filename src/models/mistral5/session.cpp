@@ -591,6 +591,42 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
             return false;
         }
     }
+    // Solo Verdict forwards use the same LoRA scratch as batched decode, even without batch staging.
+    if (cudaMalloc(&b.row_dwm[0], (size_t) kTpRowTableCap) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_dwm_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot allocate the batch DWM row mask";
+        return false;
+    }
+    const size_t v_r_bytes = (size_t) std::max(kBatchCap, verify_rows) * 3 * (size_t) g.n_embd * sizeof(float);
+    const size_t v_gn_bytes = (size_t) std::max(kBatchCap, verify_rows) * (size_t) (g.gdp.out_cols() / tp_size) * sizeof(float);
+    const size_t v_tmp_bytes = (size_t) std::max(kBatchCap, verify_rows) * 64u * sizeof(float);
+    if (cudaMalloc(&b.row_verdict[0], (size_t) kTpRowTableCap) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_verdict_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess ||
+        cudaMalloc(&b.verdict_r37, v_r_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_r38, v_r_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_gn[0], v_gn_bytes) != cudaSuccess ||
+        cudaMalloc(&b.verdict_tmp[0], v_tmp_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot allocate the Verdict-Nano scratch";
+        return false;
+    }
+    if (tp_size > 1) {
+        const int prev = b.tp_dev[0];
+        for (int r = 1; r < tp_size; ++r) {
+            cudaSetDevice(b.tp_dev[r]);
+            if (cudaMalloc(&b.row_dwm[r], (size_t) kTpRowTableCap) != cudaSuccess ||
+                cudaMalloc(&b.row_verdict[r], (size_t) kTpRowTableCap) != cudaSuccess ||
+                cudaMalloc(&b.verdict_gn[r], v_gn_bytes) != cudaSuccess ||
+                cudaMalloc(&b.verdict_tmp[r], v_tmp_bytes) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                err = "cannot allocate the batch DWM/Verdict scratch on GPU " + std::to_string(b.tp_dev[r]);
+                return false;
+            }
+        }
+        cudaSetDevice(prev);
+    }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -622,41 +658,6 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         b.dr.io_h = nullptr;
         err = "cannot pin the batched drafter's staging";
         return false;
-    }
-    if (cudaMalloc(&b.row_dwm[0], (size_t) kTpRowTableCap) != cudaSuccess ||
-        cudaHostAlloc((void**) &b.row_dwm_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        err = "cannot allocate the batch DWM row mask";
-        return false;
-    }
-    const size_t v_r_bytes = (size_t) kBatchCap * 3 * (size_t) g.n_embd * sizeof(float);
-    const size_t v_gn_bytes = (size_t) kBatchCap * (size_t) (g.gdp.out_cols() / tp_size) * sizeof(float);
-    const size_t v_tmp_bytes = (size_t) kBatchCap * 64u * sizeof(float);
-    if (cudaMalloc(&b.row_verdict[0], (size_t) kTpRowTableCap) != cudaSuccess ||
-        cudaHostAlloc((void**) &b.row_verdict_h, (size_t) kStage * kTpRowTableCap, cudaHostAllocPortable) != cudaSuccess ||
-        cudaMalloc(&b.verdict_r37, v_r_bytes) != cudaSuccess ||
-        cudaMalloc(&b.verdict_r38, v_r_bytes) != cudaSuccess ||
-        cudaMalloc(&b.verdict_gn[0], v_gn_bytes) != cudaSuccess ||
-        cudaMalloc(&b.verdict_tmp[0], v_tmp_bytes) != cudaSuccess) {
-        cudaGetLastError();
-        err = "cannot allocate the Verdict-Nano scratch";
-        return false;
-    }
-    if (tp_size > 1) {
-        const int prev = b.tp_dev[0];
-        for (int r = 1; r < tp_size; ++r) {
-            cudaSetDevice(b.tp_dev[r]);
-            if (cudaMalloc(&b.row_dwm[r], (size_t) kTpRowTableCap) != cudaSuccess ||
-                cudaMalloc(&b.row_verdict[r], (size_t) kTpRowTableCap) != cudaSuccess ||
-                cudaMalloc(&b.verdict_gn[r], v_gn_bytes) != cudaSuccess ||
-                cudaMalloc(&b.verdict_tmp[r], v_tmp_bytes) != cudaSuccess) {
-                cudaGetLastError();
-                cudaSetDevice(prev);
-                err = "cannot allocate the batch DWM/Verdict scratch on GPU " + std::to_string(b.tp_dev[r]);
-                return false;
-            }
-        }
-        cudaSetDevice(prev);
     }
     return true;
 }
@@ -894,7 +895,9 @@ bool Mistral5Model::shared_init(std::string& err) {
     // On one card let the mixer's short kernels run between waves of the routed products.
     // A peer tier keeps the side stream at high priority for its handoffs.
     const bool peer = experts_->peer();
-    if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+    // Let short decode kernels run between waves of the extra prompt lane.
+    const bool mixed = tp_sdsa_sharded_ && slots_ > 1 && prefill_streams_config() > 1;
+    if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, peer && !mixed ? 0 : prio_greatest) != cudaSuccess ||
         cudaStreamCreateWithPriority(&side_[0], cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
@@ -917,7 +920,7 @@ bool Mistral5Model::shared_init(std::string& err) {
             const int mid_prio = (p_lo + p_hi) / 2;
             ce = cudaStreamCreateWithPriority(&tp_streams_[r], cudaStreamNonBlocking, mid_prio);
         } else {
-            ce = cudaStreamCreateWithFlags(&tp_streams_[r], cudaStreamNonBlocking);
+            ce = cudaStreamCreateWithPriority(&tp_streams_[r], cudaStreamNonBlocking, mixed ? prio_greatest : 0);
         }
         if (ce != cudaSuccess) {
             cudaSetDevice(device_);

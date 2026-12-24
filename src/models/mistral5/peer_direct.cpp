@@ -1,6 +1,8 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
+#include <stdexcept>
+
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
@@ -35,6 +37,7 @@ struct PeerDirect::Impl {
         int dev = -1;
         bool colmajor_down = false;
         cudaStream_t stream = nullptr;
+        cudaEvent_t returned = nullptr;
         unsigned long long *go = nullptr, *last = nullptr, *tab = nullptr, *ptr = nullptr;
         int32_t *ids = nullptr, *start = nullptr, *ng = nullptr, *dst = nullptr, *tok = nullptr;
         float *lat = nullptr, *out = nullptr;
@@ -82,6 +85,7 @@ struct PeerDirect::Impl {
     std::vector<int> home_of;                // [layer] the layer's prompt-share side index (-1: non-P2P)
     std::vector<int> card_to_side;           // [tier peer index] index into sides (-1: non-P2P)
     std::vector<Side> sides;
+    cudaEvent_t sent_event = nullptr;
     // the thread that queues the chains of a window: one request at a time
     std::thread th;
     std::atomic<int> req{0};
@@ -119,9 +123,11 @@ struct PeerDirect::Impl {
             }
             s.graphs.clear();
             for (void* b : s.bufs) cudaFree(b);
+            if (s.returned) cudaEventDestroy(s.returned);
             if (s.stream) cudaStreamDestroy(s.stream);
         }
         for (void* b : bufs) cudaFree(b);
+        if (sent_event) cudaEventDestroy(sent_event);
         if (h_has) cudaFreeHost(h_has);
         for (Side& s : sides)
             if (s.h_tab) cudaFreeHost(s.h_tab);
@@ -199,12 +205,13 @@ struct PeerDirect::Impl {
 
     // On the peer's device: its chain for `n` rows on its stream (live: with the waits and stores; else only the launches,
     // which load every kernel before any of them spins).
-    bool enqueue(Side& s, int n, bool live, std::string& err) {
+    bool enqueue(Side& s, int n, bool live, std::string& err, int only = -1) {
         const int pairs = n * k;
         bk::PdlScope plain(false);
         const bool dep = bk::native_grouped_set_dependents(false);
         try {
             for (int l : s.layers) {
+                if (only >= 0 && only != l) continue;
                 const PeerChain c = chain_of(s, l, live);
                 peer_take(c, s.stream);
                 const uint8_t* exq_in = s.exq;
@@ -479,6 +486,10 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         why = "cannot clear the main card's words";
         return nullptr;
     }
+    if (cudaEventCreateWithFlags(&p.sent_event, cudaEventDisableTiming) != cudaSuccess) {
+        why = "cannot create a peer send event";
+        return nullptr;
+    }
     // each peer card's
     for (Impl::Side& s : p.sides) {
         core::OnDevice on(s.dev);
@@ -495,6 +506,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             cudaMemset(s.lat, 0, (size_t) p.n_moe * p.rcap * p.LT * 4) != cudaSuccess || cudaMemset(s.arrive, 0, 4) != cudaSuccess ||
             cudaMemset(s.ng, 0, 4) != cudaSuccess || cudaMemset(s.exq, 0, q8) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &s.lost, p.lost_h, 0) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s.returned, cudaEventDisableTiming) != cudaSuccess ||
             cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             why = "cannot set up the peer card's words";
@@ -598,6 +610,30 @@ bool PeerDirect::push(cudaStream_t main, bool sync, std::string& err) {
     }
     p.dirty = false;
     return true;
+}
+
+// A whole-window peer graph can spin on a future send while the prompt needs those same
+// resources to finish a collective. Order the same kernels with per-layer events during overlap.
+// Each wait captures the current record before the next layer reuses the event.
+void PeerDirect::launch_layer(int layer, int rows, cudaStream_t main) {
+    Impl& p = *impl_;
+    if (cudaEventRecord(p.sent_event, main) != cudaSuccess) throw std::runtime_error("peer send event failed");
+    for (size_t i = 0; i < p.sides.size(); ++i) {
+        if (!p.active(i, layer)) continue;
+        Impl::Side& s = p.sides[i];
+        core::OnDevice on(s.dev);
+        std::string err;
+        if (cudaStreamWaitEvent(s.stream, p.sent_event, 0) != cudaSuccess ||
+            !p.enqueue(s, rows, true, err, layer) || cudaEventRecord(s.returned, s.stream) != cudaSuccess)
+            throw std::runtime_error(err.empty() ? "peer layer event failed" : err);
+    }
+}
+
+void PeerDirect::join_layer(int layer, cudaStream_t main) {
+    Impl& p = *impl_;
+    for (size_t i = 0; i < p.sides.size(); ++i)
+        if (p.active(i, layer) && cudaStreamWaitEvent(main, p.sides[i].returned, 0) != cudaSuccess)
+            throw std::runtime_error("peer return event failed");
 }
 
 bool PeerDirect::post(int rows, std::string& err) {

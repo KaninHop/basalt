@@ -413,6 +413,7 @@ public:
     model::Result prefill_batch(model::ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
     int prefill_batch_rows() const override;
     int prefill_batch_lanes() const override;
+    bool can_decode_beside(int64_t pos) const override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override;
@@ -686,6 +687,7 @@ private:
     bool verdict_compact_ = false;
     int verdict_compact_row_ = -1;
     bool batch_verdict_any_ = false;
+    bool batch_verdict_compact_ = false;
     bool batch_verdict_all_ = false;
     bool ragged_prompt_ = false;
     int row_kv_stride_ = kBatchCap;
